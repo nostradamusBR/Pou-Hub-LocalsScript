@@ -53,6 +53,149 @@ local function stroke(obj, color, thickness)
 end
 
 ------------------------------------------------------------------
+-- Idioma + salvar configurações
+------------------------------------------------------------------
+local HttpService = game:GetService("HttpService")
+local SETTINGS_FILE = "PouHub_settings.json"
+
+local EN = {
+	["Velocidade"] = "Speed",
+	["Fly"] = "Fly",
+	["Super Pulo"] = "Super Jump",
+	["Noclip"] = "Noclip",
+	["Invisibilidade"] = "Invisibility",
+	["Pulo Infinito"] = "Infinite Jump",
+	["Gravidade"] = "Gravity",
+	["Campo de Visão"] = "Field of View",
+	["Câmera Livre"] = "Free Camera",
+	["Sensibilidade da Câmera"] = "Camera Sensitivity",
+	["Luz Total"] = "Full Bright",
+	["Invencível"] = "Invincible",
+	["Anti-AFK"] = "Anti-AFK",
+	["Observar Jogador"] = "Spectate Player",
+	["Nomes dos Jogadores"] = "Player Names",
+	["Vida dos Jogadores"] = "Player Health",
+	["Teleporte"] = "Teleport",
+	["Teleporte por Clique"] = "Click Teleport",
+	["Sem Animação no Teleporte"] = "No Teleport Animation",
+	["Cantos da Gui"] = "Gui Corners",
+	["Transparência da Gui"] = "Gui Transparency",
+	["Tamanho da Gui"] = "Gui Size",
+	["Tamanho da Bolinha"] = "Bubble Size",
+	["Cor do tema"] = "Theme color",
+	["Fonte da Gui"] = "Gui font",
+	["Idioma"] = "Language",
+	["Padrão"] = "Default",
+	["Salvar"] = "Save",
+	["Nome do local"] = "Spot name",
+	["Ir até jogador"] = "Go to player",
+	["Ir"] = "Go",
+	["Nenhum local salvo"] = "No saved spots",
+	["Cheio"] = "Full",
+	["Salvo!"] = "Saved!",
+	["Não achei"] = "Not found",
+	["Local"] = "Spot",
+	["Nenhum jogador"] = "No players",
+	["Cor própria: #FF8800 + Enter"] = "Custom color: #FF8800 + Enter",
+	["Cor inválida (use #RRGGBB)"] = "Invalid color (use #RRGGBB)",
+	["Arraste ou digite • RightShift abre/fecha"] = "Drag or type • RightShift opens/closes",
+	["A opção de invisibilidade e invencível não funcionarão em outros jogos"] = "The invisibility and invincible options will not work in other games",
+	["criado por Claude e Pou999kaka02"] = "created by Claude and Pou999kaka02",
+}
+
+local Settings = { features = {}, places = {} }
+local restoring = true -- fica true até as configurações salvas serem aplicadas
+local restoreQueue = {}
+local lang = "pt"
+local i18nList = {}
+local langHooks = {}
+
+local function tr(s)
+	if lang == "en" then return EN[s] or s end
+	return s
+end
+
+local function reg(obj, key, prop)
+	prop = prop or "Text"
+	i18nList[#i18nList + 1] = { obj = obj, key = key, prop = prop }
+	obj[prop] = tr(key)
+end
+
+local function applyLanguage()
+	for i = #i18nList, 1, -1 do
+		local it = i18nList[i]
+		if it.obj:IsDescendantOf(game) then
+			it.obj[it.prop] = tr(it.key)
+		else
+			table.remove(i18nList, i)
+		end
+	end
+	for _, h in ipairs(langHooks) do pcall(h) end
+end
+
+-- Salvar: usa arquivo (executores com writefile) ou o servidor (PouServer.lua + DataStore)
+local okEnv, genv = pcall(getfenv)
+if not okEnv or type(genv) ~= "table" then genv = {} end
+local wf, rf, isf = genv.writefile, genv.readfile, genv.isfile
+local canFile = type(wf) == "function" and type(rf) == "function" and type(isf) == "function"
+local saveRemote = nil
+
+local function getSaveRemote(timeout)
+	if saveRemote and saveRemote.Parent then return saveRemote end
+	saveRemote = ReplicatedStorage:FindFirstChild("PouSave") or ReplicatedStorage:WaitForChild("PouSave", timeout or 0.1)
+	return saveRemote
+end
+
+local function loadSettings()
+	local raw
+	if canFile then
+		local ok, res = pcall(function()
+			if isf(SETTINGS_FILE) then return rf(SETTINGS_FILE) end
+		end)
+		if ok then raw = res end
+	else
+		local r = getSaveRemote(2)
+		if r then
+			local ok, res = pcall(function() return r:InvokeServer("load") end)
+			if ok and type(res) == "string" then raw = res end
+		end
+	end
+	if type(raw) == "string" and raw ~= "" then
+		local ok, data = pcall(function() return HttpService:JSONDecode(raw) end)
+		if ok and type(data) == "table" then Settings = data end
+	end
+	if type(Settings.features) ~= "table" then Settings.features = {} end
+	if type(Settings.places) ~= "table" then Settings.places = {} end
+	lang = Settings.lang == "en" and "en" or "pt"
+end
+loadSettings()
+
+local function writeSettings()
+	local ok, json = pcall(function() return HttpService:JSONEncode(Settings) end)
+	if not ok then return end
+	if canFile then
+		pcall(wf, SETTINGS_FILE, json)
+	else
+		local r = getSaveRemote(0.1)
+		if r then
+			task.spawn(function()
+				pcall(function() r:InvokeServer("save", json) end)
+			end)
+		end
+	end
+end
+
+local saveQueued = false
+local function saveSoon()
+	if restoring or saveQueued then return end
+	saveQueued = true
+	task.delay(2, function()
+		saveQueued = false
+		writeSettings()
+	end)
+end
+
+------------------------------------------------------------------
 -- GUI base
 ------------------------------------------------------------------
 local gui = Instance.new("ScreenGui")
@@ -137,7 +280,7 @@ credit.Name = "Credit"
 credit.Size = UDim2.fromOffset(88, 32)
 credit.Position = UDim2.fromOffset(98, 4)
 credit.BackgroundTransparency = 1
-credit.Text = "criado por Claude e Pou999kaka02"
+reg(credit, "criado por Claude e Pou999kaka02")
 credit.TextColor3 = THEME.sub
 credit.Font = Enum.Font.Gotham
 credit.TextWrapped = true
@@ -236,7 +379,7 @@ local function createFeature(name, cfg)
 	label.Size = UDim2.new(1, -80, 0, 46)
 	label.Position = UDim2.new(0, 14, 0, 0)
 	label.BackgroundTransparency = 1
-	label.Text = name
+	reg(label, name)
 	label.TextXAlignment = Enum.TextXAlignment.Left
 	label.TextColor3 = THEME.text
 	label.Font = Enum.Font.GothamSemibold
@@ -262,6 +405,13 @@ local function createFeature(name, cfg)
 	corner(knob, 9)
 
 	local state = false
+	local key = cfg.key or name
+	local value = cfg.initial
+	local function persist()
+		if restoring then return end
+		Settings.features[key] = { on = state, value = value }
+		saveSoon()
+	end
 	local function setState(on)
 		state = on
 		TweenService:Create(switch, TWEEN, { BackgroundColor3 = on and THEME.accent or THEME.off }):Play()
@@ -269,17 +419,21 @@ local function createFeature(name, cfg)
 			Position = on and UDim2.new(1, -20, 0.5, -9) or UDim2.new(0, 2, 0.5, -9),
 		}):Play()
 		cfg.onToggle(on)
+		persist()
 	end
 	switch.MouseButton1Click:Connect(function()
 		setState(not state)
 	end)
 
 	if not hasSlider then
+		restoreQueue[#restoreQueue + 1] = function()
+			local sv = Settings.features[key]
+			if type(sv) == "table" and sv.on == true then setState(true) end
+		end
 		return
 	end
 
 	-- Slider
-	local value = cfg.initial
 	local minV = cfg.min or 0
 	local span = math.max(cfg.max - minV, 1)
 	local hit = Instance.new("TextButton")
@@ -340,6 +494,7 @@ local function createFeature(name, cfg)
 		box.Text = tostring(v)
 		if fire then
 			cfg.onChange(v)
+			persist()
 		end
 	end
 
@@ -366,6 +521,13 @@ local function createFeature(name, cfg)
 			setValue(value, false)
 		end
 	end)
+
+	restoreQueue[#restoreQueue + 1] = function()
+		local sv = Settings.features[key]
+		if type(sv) ~= "table" then return end
+		if type(sv.value) == "number" then setValue(sv.value, true) end
+		if sv.on == true then setState(true) end
+	end
 end
 
 ------------------------------------------------------------------
@@ -826,6 +988,303 @@ createFeature("Invencível", {
 })
 
 ------------------------------------------------------------------
+-- Anti-AFK
+------------------------------------------------------------------
+do
+	local afkConn = nil
+	local okVU, VirtualUser = pcall(function() return game:GetService("VirtualUser") end)
+	createFeature("Anti-AFK", {
+		onToggle = function(on)
+			if afkConn then
+				afkConn:Disconnect()
+				afkConn = nil
+			end
+			if on and okVU then
+				afkConn = player.Idled:Connect(function()
+					pcall(function()
+						VirtualUser:CaptureController()
+						VirtualUser:ClickButton2(Vector2.new(0, 0))
+					end)
+				end)
+			end
+		end,
+	})
+end
+
+------------------------------------------------------------------
+-- Observar jogador
+------------------------------------------------------------------
+do
+	local specOn = false
+	local specTarget = nil
+	local specLabel = nil
+
+	local function candidates()
+		local list = {}
+		for _, p in ipairs(Players:GetPlayers()) do
+			if p ~= player then list[#list + 1] = p end
+		end
+		table.sort(list, function(a, b)
+			return string.lower(a.Name) < string.lower(b.Name)
+		end)
+		return list
+	end
+
+	local function refreshSpecLabel()
+		if not specLabel then return end
+		if specTarget and specTarget.Parent == Players then
+			specLabel.Text = specTarget.DisplayName .. " (@" .. specTarget.Name .. ")"
+		else
+			specLabel.Text = tr("Nenhum jogador")
+		end
+	end
+
+	local function restoreOwnCamera()
+		if freecamEnabled then return end
+		local cam = workspace.CurrentCamera
+		local hum = getHumanoid()
+		if hum then cam.CameraSubject = hum end
+		cam.CameraType = Enum.CameraType.Custom
+	end
+
+	local function cycle(dir)
+		local list = candidates()
+		if #list == 0 then
+			specTarget = nil
+		else
+			local idx = specTarget and table.find(list, specTarget)
+			if not idx then
+				specTarget = list[dir > 0 and 1 or #list]
+			else
+				specTarget = list[((idx - 1 + dir) % #list) + 1]
+			end
+		end
+		refreshSpecLabel()
+	end
+
+	createFeature("Observar Jogador", {
+		onToggle = function(on)
+			specOn = on
+			if on then
+				if not (specTarget and specTarget.Parent == Players) then
+					specTarget = candidates()[1]
+				end
+				refreshSpecLabel()
+			else
+				restoreOwnCamera()
+			end
+		end,
+	})
+
+	local specCard = Instance.new("Frame")
+	specCard.Size = UDim2.new(1, -4, 0, 44)
+	specCard.BackgroundColor3 = THEME.card
+	specCard.BorderSizePixel = 0
+	specCard.LayoutOrder = nextOrder()
+	specCard.Parent = scroll
+	corner(specCard, 10)
+	stroke(specCard, THEME.stroke, 1)
+
+	local function arrow(text, x)
+		local b = Instance.new("TextButton")
+		b.Size = UDim2.fromOffset(34, 28)
+		b.Position = UDim2.new(x, x == 0 and 8 or -42, 0, 8)
+		b.BackgroundColor3 = THEME.accent
+		b.Text = text
+		b.TextColor3 = THEME.text
+		b.Font = Enum.Font.GothamBold
+		b.TextSize = 14
+		b.AutoButtonColor = true
+		b.Parent = specCard
+		corner(b, 8)
+		return b
+	end
+	local prevBtn = arrow("◀", 0)
+	local nextBtn = arrow("▶", 1)
+
+	specLabel = Instance.new("TextLabel")
+	specLabel.Size = UDim2.new(1, -96, 1, 0)
+	specLabel.Position = UDim2.new(0, 48, 0, 0)
+	specLabel.BackgroundTransparency = 1
+	specLabel.TextColor3 = THEME.text
+	specLabel.Font = Enum.Font.GothamSemibold
+	specLabel.TextSize = 12
+	specLabel.TextTruncate = Enum.TextTruncate.AtEnd
+	specLabel.Parent = specCard
+	refreshSpecLabel()
+
+	prevBtn.MouseButton1Click:Connect(function() cycle(-1) end)
+	nextBtn.MouseButton1Click:Connect(function() cycle(1) end)
+	langHooks[#langHooks + 1] = refreshSpecLabel
+
+	Players.PlayerRemoving:Connect(function(p)
+		if p == specTarget then
+			specTarget = nil
+			refreshSpecLabel()
+			if specOn then restoreOwnCamera() end
+		end
+	end)
+
+	RunService.RenderStepped:Connect(function()
+		if not specOn or freecamEnabled then return end
+		local cam = workspace.CurrentCamera
+		local ch = specTarget and specTarget.Character
+		local hum = ch and ch:FindFirstChildOfClass("Humanoid")
+		if hum then
+			if cam.CameraType ~= Enum.CameraType.Custom then
+				cam.CameraType = Enum.CameraType.Custom
+			end
+			if cam.CameraSubject ~= hum then
+				cam.CameraSubject = hum
+			end
+		end
+	end)
+end
+
+------------------------------------------------------------------
+-- Nomes e vida dos jogadores
+------------------------------------------------------------------
+do
+	local showNames, showHealth = false, false
+	local espData = {} -- [player] = { gui, name, back, fill, hpText }
+
+	local function removeEsp(plr)
+		local e = espData[plr]
+		if e then
+			if e.gui then e.gui:Destroy() end
+			espData[plr] = nil
+		end
+	end
+
+	local function makeEsp(plr)
+		removeEsp(plr)
+		local char = plr.Character
+		local head = char and char:FindFirstChild("Head")
+		if not head then return end
+
+		local bb = Instance.new("BillboardGui")
+		bb.Name = "PouESP"
+		bb.Adornee = head
+		bb.AlwaysOnTop = true
+		bb.Size = UDim2.fromOffset(140, 46)
+		bb.StudsOffset = Vector3.new(0, 2.8, 0)
+		bb.MaxDistance = 3000
+		bb.Parent = head
+
+		local nameL = Instance.new("TextLabel")
+		nameL.Size = UDim2.new(1, 0, 0, 16)
+		nameL.BackgroundTransparency = 1
+		nameL.TextColor3 = Color3.new(1, 1, 1)
+		nameL.Font = Enum.Font.GothamBold
+		nameL.TextSize = 14
+		nameL.TextStrokeTransparency = 0.35
+		nameL.Text = plr.DisplayName
+		nameL.Parent = bb
+
+		local back = Instance.new("Frame")
+		back.Size = UDim2.fromOffset(100, 7)
+		back.Position = UDim2.new(0.5, -50, 0, 20)
+		back.BackgroundColor3 = Color3.fromRGB(20, 20, 20)
+		back.BackgroundTransparency = 0.2
+		back.BorderSizePixel = 0
+		back.Parent = bb
+		corner(back, 4)
+		stroke(back, Color3.new(0, 0, 0), 1)
+
+		local fill = Instance.new("Frame")
+		fill.Size = UDim2.new(1, 0, 1, 0)
+		fill.BackgroundColor3 = Color3.fromRGB(80, 220, 110)
+		fill.BorderSizePixel = 0
+		fill.Parent = back
+		corner(fill, 4)
+
+		local hpT = Instance.new("TextLabel")
+		hpT.Size = UDim2.new(1, 0, 0, 14)
+		hpT.Position = UDim2.new(0, 0, 0, 29)
+		hpT.BackgroundTransparency = 1
+		hpT.TextColor3 = Color3.new(1, 1, 1)
+		hpT.Font = Enum.Font.GothamSemibold
+		hpT.TextSize = 12
+		hpT.TextStrokeTransparency = 0.35
+		hpT.Text = ""
+		hpT.Parent = bb
+
+		espData[plr] = { gui = bb, name = nameL, back = back, fill = fill, hpText = hpT }
+	end
+
+	local function updateEsp(plr, e)
+		local any = showNames or showHealth
+		e.gui.Enabled = any
+		if not any then return end
+
+		local hum = plr.Character and plr.Character:FindFirstChildOfClass("Humanoid")
+
+		e.name.Visible = showNames
+		if showNames then
+			local dist = ""
+			local head = e.gui.Adornee
+			if head then
+				local d = (workspace.CurrentCamera.CFrame.Position - head.Position).Magnitude
+				dist = " [" .. math.floor(d + 0.5) .. "m]"
+			end
+			e.name.Text = plr.DisplayName .. dist
+		end
+
+		local showBar = showHealth and hum ~= nil
+		e.back.Visible = showBar
+		e.hpText.Visible = showBar
+		if showBar then
+			local mh = math.max(hum.MaxHealth, 1)
+			local ratio = math.clamp(hum.Health / mh, 0, 1)
+			e.fill.Size = UDim2.new(ratio, 0, 1, 0)
+			e.fill.BackgroundColor3 = Color3.fromRGB(255, 70, 70):Lerp(Color3.fromRGB(80, 220, 110), ratio)
+			e.hpText.Text = math.floor(hum.Health + 0.5) .. "/" .. math.floor(mh + 0.5)
+		end
+
+		-- sem o nome, a barra sobe
+		local y = showNames and 20 or 0
+		e.back.Position = UDim2.new(0.5, -50, 0, y)
+		e.hpText.Position = UDim2.new(0, 0, 0, y + 9)
+	end
+
+	local acc = 0
+	RunService.Heartbeat:Connect(function(dt)
+		acc += dt
+		if acc < 0.12 then return end
+		acc = 0
+		local any = showNames or showHealth
+		for _, plr in ipairs(Players:GetPlayers()) do
+			if plr ~= player then
+				local e = espData[plr]
+				if any then
+					local head = plr.Character and plr.Character:FindFirstChild("Head")
+					if not e or not e.gui.Parent or e.gui.Adornee ~= head then
+						makeEsp(plr)
+						e = espData[plr]
+					end
+					if e then updateEsp(plr, e) end
+				elseif e then
+					removeEsp(plr)
+				end
+			end
+		end
+	end)
+
+	Players.PlayerRemoving:Connect(removeEsp)
+
+	createFeature("Nomes dos Jogadores", {
+		onToggle = function(on)
+			showNames = on
+		end,
+	})
+	createFeature("Vida dos Jogadores", {
+		onToggle = function(on)
+			showHealth = on
+		end,
+	})
+end
+
+------------------------------------------------------------------
 -- Teleporte (vários locais salvos, jogadores e clique)
 ------------------------------------------------------------------
 do
@@ -833,6 +1292,16 @@ do
 	local locCounter = 0
 	local MAX_LOCATIONS = 8
 	local tpNoAnim = false -- true = teleporta direto, sem animação
+
+	local function persistLocations()
+		if restoring then return end
+		local arr = {}
+		for _, l in ipairs(locations) do
+			arr[#arr + 1] = { name = l.name, cf = { l.cf:GetComponents() } }
+		end
+		Settings.places[tostring(game.PlaceId)] = arr
+		saveSoon()
+	end
 
 	local card = Instance.new("Frame")
 	card.Size = UDim2.new(1, -4, 0, 0)
@@ -860,7 +1329,7 @@ do
 	label.Size = UDim2.new(1, 0, 0, 22)
 	label.LayoutOrder = 1
 	label.BackgroundTransparency = 1
-	label.Text = "Teleporte"
+	reg(label, "Teleporte")
 	label.TextXAlignment = Enum.TextXAlignment.Left
 	label.TextColor3 = THEME.text
 	label.Font = Enum.Font.GothamSemibold
@@ -872,7 +1341,7 @@ do
 		b.Size = size
 		b.Position = pos
 		b.BackgroundColor3 = color
-		b.Text = text
+		reg(b, text)
 		b.TextColor3 = THEME.text
 		b.Font = Enum.Font.GothamBold
 		b.TextSize = 12
@@ -887,7 +1356,7 @@ do
 		box.Size = size
 		box.BackgroundColor3 = THEME.bg
 		box.Text = ""
-		box.PlaceholderText = placeholder
+		reg(box, placeholder, "PlaceholderText")
 		box.PlaceholderColor3 = THEME.sub
 		box.TextColor3 = THEME.text
 		box.Font = Enum.Font.Gotham
@@ -901,7 +1370,7 @@ do
 
 	local function flash(btn, msg)
 		local old = btn.Text
-		btn.Text = msg
+		btn.Text = tr(msg)
 		task.delay(1.2, function()
 			if btn.Parent then btn.Text = old end
 		end)
@@ -1112,7 +1581,7 @@ do
 	local emptyLabel = Instance.new("TextLabel")
 	emptyLabel.Size = UDim2.new(1, 0, 0, 20)
 	emptyLabel.BackgroundTransparency = 1
-	emptyLabel.Text = "Nenhum local salvo"
+	reg(emptyLabel, "Nenhum local salvo")
 	emptyLabel.TextColor3 = THEME.sub
 	emptyLabel.Font = Enum.Font.Gotham
 	emptyLabel.TextSize = 12
@@ -1152,6 +1621,7 @@ do
 			if loc.marker then loc.marker.folder:Destroy() end
 			row:Destroy()
 			emptyLabel.Visible = #locations == 0
+			persistLocations()
 		end)
 	end
 
@@ -1164,15 +1634,36 @@ do
 		end
 		locCounter += 1
 		local n = nameBox.Text:match("^%s*(.-)%s*$")
-		if n == "" then n = "Local " .. locCounter end
+		if n == "" then n = tr("Local") .. " " .. locCounter end
 		local loc = { name = n, cf = root.CFrame }
 		table.insert(locations, loc)
 		createMarker(loc)
 		addEntryUI(loc)
 		emptyLabel.Visible = false
 		nameBox.Text = ""
+		persistLocations()
 		flash(saveBtn, "Salvo!")
 	end)
+
+	-- Restaurar locais salvos deste jogo
+	restoreQueue[#restoreQueue + 1] = function()
+		local arr = Settings.places[tostring(game.PlaceId)]
+		if type(arr) ~= "table" then return end
+		for _, e in ipairs(arr) do
+			if #locations >= MAX_LOCATIONS then break end
+			if type(e) == "table" and type(e.cf) == "table" and #e.cf == 12 and type(e.name) == "string" then
+				local ok, cf = pcall(function() return CFrame.new(table.unpack(e.cf)) end)
+				if ok then
+					locCounter += 1
+					local loc = { name = e.name, cf = cf }
+					table.insert(locations, loc)
+					createMarker(loc)
+					addEntryUI(loc)
+					emptyLabel.Visible = false
+				end
+			end
+		end
+	end
 
 	-- Ir até um jogador
 	local playerRow = Instance.new("Frame")
@@ -1285,7 +1776,7 @@ end
 local hint = Instance.new("TextLabel")
 hint.Size = UDim2.new(1, -4, 0, 22)
 hint.BackgroundTransparency = 1
-hint.Text = "Arraste ou digite • RightShift abre/fecha"
+reg(hint, "Arraste ou digite • RightShift abre/fecha")
 hint.TextColor3 = THEME.sub
 hint.Font = Enum.Font.Gotham
 hint.TextSize = 12
@@ -1357,7 +1848,12 @@ task.spawn(function()
 		waited += task.wait()
 	end
 	local sz = guiSize()
-	setBubblePos(sz.X - BUBBLE - 12, sz.Y * 0.25)
+	local sb = Settings.bubble
+	if type(sb) == "table" and type(sb[1]) == "number" and type(sb[2]) == "number" then
+		setBubblePos(sb[1], sb[2])
+	else
+		setBubblePos(sz.X - BUBBLE - 12, sz.Y * 0.25)
+	end
 end)
 
 -- Órbita tracejada (traços alinhados com a curva)
@@ -1615,7 +2111,7 @@ do
 	themeLabel.Size = UDim2.new(1, -28, 0, 30)
 	themeLabel.Position = UDim2.new(0, 14, 0, 2)
 	themeLabel.BackgroundTransparency = 1
-	themeLabel.Text = "Cor do tema"
+	reg(themeLabel, "Cor do tema")
 	themeLabel.TextXAlignment = Enum.TextXAlignment.Left
 	themeLabel.TextColor3 = THEME.text
 	themeLabel.Font = Enum.Font.GothamSemibold
@@ -1647,6 +2143,12 @@ do
 			THEME.accent = color
 			recolor(old, color)
 		end
+		Settings.accent = {
+			math.floor(color.R * 255 + 0.5),
+			math.floor(color.G * 255 + 0.5),
+			math.floor(color.B * 255 + 0.5),
+		}
+		saveSoon()
 	end
 
 	local swatches = {}
@@ -1682,7 +2184,7 @@ do
 	hexBox.Position = UDim2.new(0, 12, 0, 76)
 	hexBox.BackgroundColor3 = THEME.bg
 	hexBox.Text = ""
-	hexBox.PlaceholderText = "Cor própria: #FF8800 + Enter"
+	reg(hexBox, "Cor própria: #FF8800 + Enter", "PlaceholderText")
 	hexBox.PlaceholderColor3 = THEME.sub
 	hexBox.TextColor3 = THEME.text
 	hexBox.Font = Enum.Font.Gotham
@@ -1709,7 +2211,16 @@ do
 			hexBox.Text = ""
 		else
 			hexBox.Text = ""
-			hexBox.PlaceholderText = "Cor inválida (use #RRGGBB)"
+			hexBox.PlaceholderText = tr("Cor inválida (use #RRGGBB)")
+		end
+	end)
+
+	-- A cor salva é aplicada ANTES de ligar as funções (para os switches pegarem a cor certa)
+	table.insert(restoreQueue, 1, function()
+		local a = Settings.accent
+		if type(a) == "table" and type(a[1]) == "number" and type(a[2]) == "number" and type(a[3]) == "number" then
+			applyAccent(Color3.fromRGB(a[1], a[2], a[3]))
+			refreshSelection()
 		end
 	end)
 
@@ -1796,7 +2307,7 @@ do
 	fontLabel.Size = UDim2.new(1, -130, 0, 46)
 	fontLabel.Position = UDim2.new(0, 14, 0, 0)
 	fontLabel.BackgroundTransparency = 1
-	fontLabel.Text = "Fonte da Gui"
+	reg(fontLabel, "Fonte da Gui")
 	fontLabel.TextXAlignment = Enum.TextXAlignment.Left
 	fontLabel.TextColor3 = THEME.text
 	fontLabel.Font = Enum.Font.GothamSemibold
@@ -1807,7 +2318,7 @@ do
 	fontBtn.Size = UDim2.fromOffset(96, 28)
 	fontBtn.Position = UDim2.new(1, -108, 0, 10)
 	fontBtn.BackgroundColor3 = THEME.accent
-	fontBtn.Text = FONTS[1][1]
+	fontBtn.Text = tr(FONTS[1][1])
 	fontBtn.TextColor3 = THEME.text
 	fontBtn.Font = Enum.Font.GothamBold
 	fontBtn.TextSize = 12
@@ -1815,13 +2326,81 @@ do
 	fontBtn.Parent = fontCard
 	corner(fontBtn, 8)
 
-	fontBtn.MouseButton1Click:Connect(function()
-		fontIdx = fontIdx % #FONTS + 1
-		fontBtn.Text = FONTS[fontIdx][1]
+	local function setFontIdx(i)
+		fontIdx = i
+		fontBtn.Text = tr(FONTS[fontIdx][1])
 		for _, d in ipairs(gui:GetDescendants()) do
 			applyFont(d)
 		end
+	end
+	fontBtn.MouseButton1Click:Connect(function()
+		setFontIdx(fontIdx % #FONTS + 1)
+		Settings.font = fontIdx
+		saveSoon()
 	end)
+	langHooks[#langHooks + 1] = function()
+		fontBtn.Text = tr(FONTS[fontIdx][1])
+	end
+	restoreQueue[#restoreQueue + 1] = function()
+		local f = Settings.font
+		if type(f) == "number" and f >= 1 and f <= #FONTS and f ~= fontIdx then
+			setFontIdx(math.floor(f))
+		end
+	end
+
+	-- Idioma (Português BR / English)
+	local langCard = Instance.new("Frame")
+	langCard.Size = UDim2.new(1, -4, 0, 48)
+	langCard.BackgroundColor3 = THEME.card
+	langCard.BorderSizePixel = 0
+	langCard.LayoutOrder = nextOrder()
+	langCard.Parent = scroll
+	corner(langCard, 10)
+	stroke(langCard, THEME.stroke, 1)
+
+	local langLabel = Instance.new("TextLabel")
+	langLabel.Size = UDim2.new(1, -150, 0, 46)
+	langLabel.Position = UDim2.new(0, 14, 0, 0)
+	langLabel.BackgroundTransparency = 1
+	langLabel.TextXAlignment = Enum.TextXAlignment.Left
+	langLabel.TextColor3 = THEME.text
+	langLabel.Font = Enum.Font.GothamSemibold
+	langLabel.TextSize = 14
+	langLabel.Parent = langCard
+	reg(langLabel, "Idioma")
+
+	local function langButton(text, x)
+		local b = Instance.new("TextButton")
+		b.Size = UDim2.fromOffset(58, 28)
+		b.Position = UDim2.new(1, x, 0, 10)
+		b.BackgroundColor3 = THEME.off
+		b.Text = text
+		b.TextColor3 = THEME.text
+		b.Font = Enum.Font.GothamBold
+		b.TextSize = 12
+		b.AutoButtonColor = true
+		b.Parent = langCard
+		corner(b, 8)
+		return b
+	end
+	local btnPT = langButton("PT-BR", -134)
+	local btnEN = langButton("EN", -70)
+
+	local function refreshLang()
+		btnPT.BackgroundColor3 = (lang == "pt") and THEME.accent or THEME.off
+		btnEN.BackgroundColor3 = (lang == "en") and THEME.accent or THEME.off
+	end
+	local function setLanguage(l)
+		if lang == l then return end
+		lang = l
+		Settings.lang = l
+		applyLanguage()
+		refreshLang()
+		saveSoon()
+	end
+	btnPT.MouseButton1Click:Connect(function() setLanguage("pt") end)
+	btnEN.MouseButton1Click:Connect(function() setLanguage("en") end)
+	refreshLang()
 
 	-- Tamanho da Gui (mantém o centro no lugar)
 	local guiSizeOn, guiSizeVal = false, 100
@@ -1878,7 +2457,7 @@ do
 	local note = Instance.new("TextLabel")
 	note.Size = UDim2.new(1, -4, 0, 30)
 	note.BackgroundTransparency = 1
-	note.Text = "A opção de invisibilidade e invencível não funcionarão em outros jogos"
+	reg(note, "A opção de invisibilidade e invencível não funcionarão em outros jogos")
 	note.TextColor3 = THEME.sub
 	note.Font = Enum.Font.Gotham
 	note.TextSize = 11
@@ -1967,12 +2546,17 @@ UserInputService.InputEnded:Connect(function(input)
 	if dragging and sameInput(dragInput, input) then
 		dragging = false
 		dragInput = nil
+		Settings.hub = { math.floor(frame.AbsolutePosition.X), math.floor(frame.AbsolutePosition.Y) }
+		saveSoon()
 	end
 	if bubbleDrag and sameInput(bubbleInput, input) then
 		bubbleDrag = false
 		bubbleInput = nil
 		if bubbleMoved < 8 then
 			task.spawn(runGenie, hubOpen)
+		else
+			Settings.bubble = { math.floor(bubblePos.X), math.floor(bubblePos.Y) }
+			saveSoon()
 		end
 	end
 end)
@@ -2002,5 +2586,44 @@ RunService.Heartbeat:Connect(function()
 	if jumpEnabled and hum.JumpPower ~= jumpPower then
 		hum.UseJumpPower = true
 		hum.JumpPower = jumpPower
+	end
+end)
+
+------------------------------------------------------------------
+-- Restaurar configurações salvas
+------------------------------------------------------------------
+task.spawn(function()
+	local waited = 0
+	while not (player.Character and getRootPart()) and waited < 10 do
+		waited += task.wait(0.2)
+	end
+	task.wait(0.3)
+
+	-- posição do Hub
+	local hp = Settings.hub
+	if type(hp) == "table" and type(hp[1]) == "number" and type(hp[2]) == "number" then
+		local vs = workspace.CurrentCamera.ViewportSize
+		frame.Position = UDim2.fromOffset(
+			math.clamp(hp[1], 0, math.max(vs.X - 80, 0)),
+			math.clamp(hp[2], 0, math.max(vs.Y - 80, 0))
+		)
+		task.wait(0.1)
+	end
+
+	for _, fn in ipairs(restoreQueue) do
+		local ok, err = pcall(fn)
+		if not ok then warn("[Pou Hub] erro ao restaurar:", err) end
+	end
+	restoring = false
+
+	-- Invencível / Invisibilidade precisam do PouServer: reenvia quando ele estiver pronto
+	local w = 0
+	while (godRemote == nil or invisRemote == nil) and w < 6 do
+		w += task.wait(0.25)
+	end
+	if godEnabled and godRemote then godRemote:FireServer(true) end
+	if invisEnabled and invisRemote then
+		captureOriginals()
+		invisRemote:FireServer(true)
 	end
 end)
