@@ -1,11 +1,799 @@
--- Pou Hub | LocalScript
--- Coloca em: StarterPlayer > StarterPlayerScripts
+-- Pou Hub | ARQUIVO ÚNICO (cliente + servidor)
+--
+-- Este arquivo tem as duas partes. Cada lado roda só a sua:
+--   * Cole este mesmo código num Script (normal) em ServerScriptService  -> roda a parte do servidor
+--   * Cole este mesmo código num LocalScript em StarterPlayer > StarterPlayerScripts -> roda o Hub
+--   * Em executor (jogo que não é seu) basta rodar o arquivo: só a parte do Hub funciona
 
 local Players = game:GetService("Players")
 local UserInputService = game:GetService("UserInputService")
 local RunService = game:GetService("RunService")
 local TweenService = game:GetService("TweenService")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
+
+------------------------------------------------------------------
+-- PARTE DO SERVIDOR (roda só quando este arquivo está num Script em ServerScriptService)
+------------------------------------------------------------------
+if RunService:IsServer() then
+	-- Pele preta em chamas, Fantasmas e Mostrar Imagem:
+	-- true  = ao ligar, o efeito vale para TODOS os jogadores (inclusive quem entrar depois)
+	-- false = vale só para quem ligou
+	local EFFECTS_FOR_EVERYONE = true
+
+	local remote = Instance.new("RemoteEvent")
+	remote.Name = "PouInvisible"
+	remote.Parent = ReplicatedStorage
+
+	local originals = {} -- [player] = { [instância] = transparência original }
+	local invisible = {} -- [player] = true/false
+
+	local function isInvisPart(d)
+		return (d:IsA("BasePart") and d.Name ~= "HumanoidRootPart") or d:IsA("Decal")
+	end
+
+	local function setInvisible(plr, on)
+		local char = plr.Character
+		if not char then return end
+
+		if on then
+			originals[plr] = {}
+			for _, d in ipairs(char:GetDescendants()) do
+				if isInvisPart(d) then
+					originals[plr][d] = d.Transparency
+					d.Transparency = 1
+				end
+			end
+			local hum = char:FindFirstChildOfClass("Humanoid")
+			if hum then
+				hum.DisplayDistanceType = Enum.HumanoidDisplayDistanceType.None
+			end
+		else
+			for d, original in pairs(originals[plr] or {}) do
+				if d and d.Parent then
+					d.Transparency = original
+				end
+			end
+			originals[plr] = nil
+			local hum = char:FindFirstChildOfClass("Humanoid")
+			if hum then
+				hum.DisplayDistanceType = Enum.HumanoidDisplayDistanceType.Viewer
+			end
+		end
+		invisible[plr] = on
+	end
+
+	remote.OnServerEvent:Connect(function(plr, on)
+		if typeof(on) ~= "boolean" then return end
+		setInvisible(plr, on)
+	end)
+
+	Players.PlayerRemoving:Connect(function(plr)
+		originals[plr] = nil
+		invisible[plr] = nil
+	end)
+
+	------------------------------------------------------------------
+	-- Invencível
+	------------------------------------------------------------------
+	local godRemote = Instance.new("RemoteEvent")
+	godRemote.Name = "PouGod"
+	godRemote.Parent = ReplicatedStorage
+
+	local godConnections = {}
+
+	local function setGod(plr, on)
+		local char = plr.Character
+		if not char then return end
+		local hum = char:FindFirstChildOfClass("Humanoid")
+		if not hum then return end
+
+		if godConnections[plr] then
+			godConnections[plr]:Disconnect()
+			godConnections[plr] = nil
+		end
+		local ff = char:FindFirstChild("PouForceField")
+		if ff then ff:Destroy() end
+
+		if on then
+			local field = Instance.new("ForceField")
+			field.Name = "PouForceField"
+			field.Visible = false
+			field.Parent = char
+
+			hum.Health = hum.MaxHealth
+			godConnections[plr] = hum.HealthChanged:Connect(function()
+				if hum.Health < hum.MaxHealth and hum.Health > 0 then
+					hum.Health = hum.MaxHealth
+				end
+			end)
+		end
+	end
+
+	godRemote.OnServerEvent:Connect(function(plr, on)
+		if typeof(on) ~= "boolean" then return end
+		setGod(plr, on)
+	end)
+
+	Players.PlayerRemoving:Connect(function(plr)
+		if godConnections[plr] then
+			godConnections[plr]:Disconnect()
+			godConnections[plr] = nil
+		end
+	end)
+
+	------------------------------------------------------------------
+	-- Salvar configurações (DataStore)
+	-- Precisa de: Game Settings > Security > "Enable Studio Access to API Services"
+	-- (para testar no Studio) e o jogo publicado.
+	------------------------------------------------------------------
+	local DataStoreService = game:GetService("DataStoreService")
+
+	local saveRemote = Instance.new("RemoteFunction")
+	saveRemote.Name = "PouSave"
+	saveRemote.Parent = ReplicatedStorage
+
+	local store = nil
+	pcall(function()
+		store = DataStoreService:GetDataStore("PouHubSettings_v1")
+	end)
+
+	local MAX_SIZE = 40000 -- tamanho máximo do texto salvo
+	local MIN_INTERVAL = 8 -- segundos entre gravações do mesmo jogador
+
+	local pendingSave = {} -- [player] = texto JSON
+	local lastWrite = {}
+	local scheduled = {}
+
+	local function flush(plr, key)
+		local data = pendingSave[plr]
+		pendingSave[plr] = nil
+		if data and store then
+			pcall(function()
+				store:SetAsync(key, data)
+			end)
+			lastWrite[plr] = os.clock()
+		end
+	end
+
+	saveRemote.OnServerInvoke = function(plr, action, data)
+		if not store then return nil end
+
+		if action == "load" then
+			local ok, res = pcall(function()
+				return store:GetAsync(tostring(plr.UserId))
+			end)
+			if ok and type(res) == "string" then
+				return res
+			end
+			return nil
+		elseif action == "save" then
+			if type(data) ~= "string" or #data > MAX_SIZE then return false end
+			pendingSave[plr] = data
+			if not scheduled[plr] then
+				scheduled[plr] = true
+				local key = tostring(plr.UserId)
+				local wait = math.max(0, MIN_INTERVAL - (os.clock() - (lastWrite[plr] or -100)))
+				task.delay(wait, function()
+					scheduled[plr] = nil
+					flush(plr, key)
+				end)
+			end
+			return true
+		end
+		return nil
+	end
+
+	Players.PlayerRemoving:Connect(function(plr)
+		flush(plr, tostring(plr.UserId))
+		pendingSave[plr] = nil
+		lastWrite[plr] = nil
+		scheduled[plr] = nil
+	end)
+
+	game:BindToClose(function()
+		for plr in pairs(pendingSave) do
+			flush(plr, tostring(plr.UserId))
+		end
+	end)
+
+	------------------------------------------------------------------
+	-- Camisa no céu
+	-- Pega a camisa do jogador e cobre o céu inteiro com ela: em cima, nos lados e embaixo (todos veem)
+	------------------------------------------------------------------
+	local InsertService = game:GetService("InsertService")
+
+	local shirtRemote = Instance.new("RemoteEvent")
+	shirtRemote.Name = "PouShirtSky"
+	shirtRemote.Parent = ReplicatedStorage
+
+	-- Música que toca (para todos) enquanto a Camisa no Céu estiver ligada.
+	-- Cole aqui o ID do áudio, ex: "rbxassetid://123456789". Deixe "" para ficar sem música.
+	local SKY_MUSIC_ID = "rbxassetid://136932193331774"
+	local SKY_MUSIC_VOLUME = 0.6
+
+	-- Imagem que cobre o céu (e o chão). Cole o ID do Decal/Imagem. Use 0 para usar a camisa do jogador.
+	local SKY_IMAGE_ID = 11818627075
+	-- Zoom da imagem em cada lado do céu: 1 = imagem inteira, maior = imagem mais ampliada.
+	local SKY_ZOOM = 4
+	-- Troca o chão pela imagem também (true/false)
+	local SKY_FLOOR = true
+	-- Tamanho de cada repetição da imagem no chão, em studs (use um divisor de 2048: 32, 64, 128...)
+	local FLOOR_TILE = 64
+
+	local SKY_HEIGHT = 900 -- altura do painel acima do jogador
+	local SKY_SIZE = Vector3.new(420, 1, 400)
+
+	-- Fogo pequeno e vermelho espalhado pelo chão
+	local FIRE_RADIUS = 36  -- até onde o fogo cobre o chão ao redor do jogador, em studs
+	local FIRE_SPACING = 6  -- distância entre um fogo e outro (menor = mais fogo, maior = mais espaço)
+	local FIRE_SIZE = 3     -- tamanho de cada fogo (pequeno)
+
+	-- Mapa avermelhado (leve). Mais claro = menos vermelho. Ex: 255,190,190 é mais fraco
+	local RED_TINT = Color3.fromRGB(255, 175, 175)
+
+	local skyParts = {} -- [player] = Part
+	local floorParts = {} -- [player] = Model do chão
+	local fireModels = {} -- [player] = Model dos fogos
+	local lastSky = {}
+	local redTint = nil
+
+	-- liga o tom vermelho enquanto alguém estiver com a Camisa no Céu ligada
+	local function updateRedTint()
+		local n = 0
+		for _ in pairs(skyParts) do n += 1 end
+		if n > 0 then
+			if not redTint then
+				redTint = Instance.new("ColorCorrectionEffect")
+				redTint.Name = "PouRedTint"
+				redTint.TintColor = RED_TINT
+				redTint.Saturation = 0.1
+				redTint.Parent = game:GetService("Lighting")
+			end
+		elseif redTint then
+			redTint:Destroy()
+			redTint = nil
+		end
+	end
+
+	local function removeSky(plr)
+		local p = skyParts[plr]
+		if p then
+			p:Destroy()
+			skyParts[plr] = nil
+		end
+		local f = floorParts[plr]
+		if f then
+			f:Destroy()
+			floorParts[plr] = nil
+		end
+		local fm = fireModels[plr]
+		if fm then
+			fm:Destroy()
+			fireModels[plr] = nil
+		end
+		updateRedTint()
+	end
+
+	local function thumb(assetId)
+		return "rbxthumb://type=Asset&id=" .. assetId .. "&w=420&h=420"
+	end
+
+	local function getShirtTexture(plr)
+		-- 1) camisa clássica que o personagem está usando agora (imagem plana da camisa)
+		local char = plr.Character
+		local shirt = char and char:FindFirstChildOfClass("Shirt")
+		if shirt and shirt.ShirtTemplate ~= "" then
+			return shirt.ShirtTemplate
+		end
+
+		-- 2) descrição do avatar (aplicada no personagem, ou a do perfil)
+		local desc
+		local hum = char and char:FindFirstChildOfClass("Humanoid")
+		if hum then
+			local ok, d = pcall(function()
+				return hum:GetAppliedDescription()
+			end)
+			if ok then desc = d end
+		end
+		if not desc then
+			local ok, d = pcall(function()
+				return Players:GetHumanoidDescriptionFromUserId(plr.UserId)
+			end)
+			if ok then desc = d end
+		end
+		if not desc then
+			warn("[PouServer] Não consegui ler o avatar de " .. plr.Name)
+			return nil
+		end
+
+		local shirtId = desc.Shirt
+		if shirtId and shirtId ~= 0 then
+			-- tenta pegar a imagem plana da camisa
+			local ok, tex = pcall(function()
+				local model = InsertService:LoadAsset(shirtId)
+				local s = model:FindFirstChildWhichIsA("Shirt", true)
+				local t = s and s.ShirtTemplate
+				model:Destroy()
+				return t
+			end)
+			if ok and type(tex) == "string" and tex ~= "" then
+				return tex
+			end
+			-- se não deu, usa a miniatura da camisa
+			return thumb(shirtId)
+		end
+
+		-- 3) camiseta gráfica (T-Shirt), se não tiver camisa
+		local tShirtId = desc.GraphicTShirt
+		if tShirtId and tShirtId ~= 0 then
+			return thumb(tShirtId)
+		end
+
+		warn("[PouServer] " .. plr.Name .. " não está usando camisa nem camiseta no avatar.")
+		return nil
+	end
+
+	local function setSky(plr, on)
+		removeSky(plr)
+		if not on then return end
+
+		local tex = (SKY_IMAGE_ID ~= 0) and thumb(SKY_IMAGE_ID) or getShirtTexture(plr)
+		if not tex then return end
+		if not plr.Parent then return end
+
+		local root = plr.Character and plr.Character:FindFirstChild("HumanoidRootPart")
+		local base = root and root.Position or Vector3.zero
+
+		local model = Instance.new("Model")
+		model.Name = "PouShirtSky_" .. plr.UserId
+		pcall(function()
+			model.ModelStreamingMode = Enum.ModelStreamingMode.Persistent
+		end)
+
+		local HALF = 1000
+		local OFFSET = Vector3.new(0, 200, 0)
+		local center = base + OFFSET
+
+		-- direção, tamanho e as DUAS faces do painel (a camisa aparece dos dois lados,
+		-- então não importa de que lado você olha: cima, baixo, frente, trás e laterais)
+		local panels = {
+			{ Vector3.new(0, 1, 0),  Vector3.new(2000, 1, 2000), { Enum.NormalId.Top, Enum.NormalId.Bottom } }, -- cima
+			{ Vector3.new(0, -1, 0), Vector3.new(2000, 1, 2000), { Enum.NormalId.Top, Enum.NormalId.Bottom } }, -- baixo
+			{ Vector3.new(1, 0, 0),  Vector3.new(1, 2000, 2000), { Enum.NormalId.Left, Enum.NormalId.Right } }, -- lado +X
+			{ Vector3.new(-1, 0, 0), Vector3.new(1, 2000, 2000), { Enum.NormalId.Left, Enum.NormalId.Right } }, -- lado -X
+			{ Vector3.new(0, 0, 1),  Vector3.new(2000, 2000, 1), { Enum.NormalId.Front, Enum.NormalId.Back } }, -- frente/trás +Z
+			{ Vector3.new(0, 0, -1), Vector3.new(2000, 2000, 1), { Enum.NormalId.Front, Enum.NormalId.Back } }, -- frente/trás -Z
+		}
+
+		for _, info in ipairs(panels) do
+			local part = Instance.new("Part")
+			part.Name = "Panel"
+			part.Anchored = true
+			part.CanCollide = false
+			part.CanQuery = false
+			part.CanTouch = false
+			part.CastShadow = false
+			part.Transparency = 1
+			part.Size = info[2]
+			part.CFrame = CFrame.new(center + info[1] * HALF)
+			part.Parent = model
+
+			for _, face in ipairs(info[3]) do
+				local sg = Instance.new("SurfaceGui")
+				sg.Adornee = part
+				sg.Face = face
+				sg.LightInfluence = 0
+				sg.Brightness = 1
+				sg.AlwaysOnTop = false
+				sg.MaxDistance = 100000
+				sg.SizingMode = Enum.SurfaceGuiSizingMode.FixedSize
+				sg.CanvasSize = Vector2.new(1024, 1024)
+				sg.Parent = part
+
+				local img = Instance.new("ImageLabel")
+				img.Size = UDim2.fromScale(SKY_ZOOM, SKY_ZOOM)
+				img.Position = UDim2.fromScale((1 - SKY_ZOOM) / 2, (1 - SKY_ZOOM) / 2)
+				img.BackgroundTransparency = 1
+				img.Image = tex
+				img.ScaleType = Enum.ScaleType.Stretch
+				img.Parent = sg
+			end
+		end
+
+		-- música: fica dentro do model, então some junto quando a camisa é desligada
+		if SKY_MUSIC_ID ~= "" then
+			local music = Instance.new("Sound")
+			music.Name = "PouSkyMusic"
+			music.SoundId = SKY_MUSIC_ID
+			music.Volume = SKY_MUSIC_VOLUME
+			music.Looped = true
+			music.Parent = model
+			model.Parent = workspace
+			music:Play()
+		else
+			model.Parent = workspace
+		end
+		skyParts[plr] = model
+
+		-- chão com a imagem (repete a cada FLOOR_TILE studs e acompanha o jogador)
+		if SKY_FLOOR then
+			local floorModel = Instance.new("Model")
+			floorModel.Name = "PouFloor_" .. plr.UserId
+			pcall(function()
+				floorModel.ModelStreamingMode = Enum.ModelStreamingMode.Persistent
+			end)
+
+			local floor = Instance.new("Part")
+			floor.Name = "Floor"
+			floor.Anchored = true
+			floor.CanCollide = false
+			floor.CanQuery = false
+			floor.CanTouch = false
+			floor.CastShadow = false
+			floor.Material = Enum.Material.SmoothPlastic
+			floor.Color = Color3.fromRGB(30, 30, 30)
+			floor.Size = Vector3.new(2048, 0.1, 2048)
+			floor.Position = Vector3.new(base.X, base.Y - 3, base.Z)
+			floor.Parent = floorModel
+
+			local texture = Instance.new("Texture")
+			texture.Face = Enum.NormalId.Top
+			texture.Texture = tex
+			texture.StudsPerTileU = FLOOR_TILE
+			texture.StudsPerTileV = FLOOR_TILE
+			texture.Parent = floor
+
+			floorModel.Parent = workspace
+			floorParts[plr] = floorModel
+
+			task.spawn(function()
+				local rp = RaycastParams.new()
+				rp.FilterType = Enum.RaycastFilterType.Exclude
+				local groundY = floor.Position.Y
+				local lastPos = nil
+				while floorParts[plr] == floorModel and floorModel.Parent do
+					local char = plr.Character
+					local r = char and char:FindFirstChild("HumanoidRootPart")
+					if r then
+						local ignore = { floorModel, model }
+						for _, p in ipairs(Players:GetPlayers()) do
+							if p.Character then
+								table.insert(ignore, p.Character)
+							end
+						end
+						rp.FilterDescendantsInstances = ignore
+						local hit = workspace:Raycast(r.Position, Vector3.new(0, -500, 0), rp)
+						if hit then
+							groundY = hit.Position.Y + 0.06
+						end
+						-- anda em passos do tamanho do tile para a imagem não "deslizar"
+						local x = math.floor(r.Position.X / FLOOR_TILE + 0.5) * FLOOR_TILE
+						local z = math.floor(r.Position.Z / FLOOR_TILE + 0.5) * FLOOR_TILE
+						local newPos = Vector3.new(x, groundY, z)
+						if newPos ~= lastPos then
+							lastPos = newPos
+							floor.Position = newPos
+						end
+					end
+					task.wait(0.25)
+				end
+			end)
+		end
+
+		-- mapa avermelhado
+		updateRedTint()
+
+		-- fogo pequeno e vermelho espalhado no chão ao redor do jogador
+		local fireModel = Instance.new("Model")
+		fireModel.Name = "PouFires_" .. plr.UserId
+		fireModel.Parent = workspace
+		fireModels[plr] = fireModel
+
+		local fires = {}
+		local rngOff = Random.new()
+		local offsets = {}
+		local steps = math.floor(FIRE_RADIUS / FIRE_SPACING)
+		for gx = -steps, steps do
+			for gz = -steps, steps do
+				local ox, oz = gx * FIRE_SPACING, gz * FIRE_SPACING
+				if math.sqrt(ox * ox + oz * oz) <= FIRE_RADIUS then
+					table.insert(offsets, Vector3.new(
+						ox + rngOff:NextNumber(-1.5, 1.5), 0, oz + rngOff:NextNumber(-1.5, 1.5)
+					))
+				end
+			end
+		end
+		for i = 1, #offsets do
+			local p = Instance.new("Part")
+			p.Name = "FireSpot"
+			p.Anchored = true
+			p.CanCollide = false
+			p.CanQuery = false
+			p.CanTouch = false
+			p.CastShadow = false
+			p.Transparency = 1
+			p.Size = Vector3.new(1, 1, 1)
+			p.Parent = fireModel
+
+			local fire = Instance.new("Fire")
+			fire.Size = FIRE_SIZE
+			fire.Heat = 2
+			fire.Color = Color3.fromRGB(255, 30, 30)
+			fire.SecondaryColor = Color3.fromRGB(140, 0, 0)
+			fire.Parent = p
+
+			fires[i] = { part = p, offset = offsets[i] }
+		end
+
+		task.spawn(function()
+			local rng = Random.new()
+			local rp = RaycastParams.new()
+			rp.FilterType = Enum.RaycastFilterType.Exclude
+			local center = nil
+			while fireModels[plr] == fireModel and fireModel.Parent do
+				local r = plr.Character and plr.Character:FindFirstChild("HumanoidRootPart")
+				-- só reposiciona quando o jogador se afasta, para não pesar
+				if r and (not center or (r.Position - center).Magnitude > FIRE_SPACING * 2) then
+					center = Vector3.new(
+						math.floor(r.Position.X / FIRE_SPACING + 0.5) * FIRE_SPACING,
+						r.Position.Y,
+						math.floor(r.Position.Z / FIRE_SPACING + 0.5) * FIRE_SPACING
+					)
+					local ignore = { fireModel, model }
+					if floorParts[plr] then table.insert(ignore, floorParts[plr]) end
+					for _, p in ipairs(Players:GetPlayers()) do
+						if p.Character then table.insert(ignore, p.Character) end
+					end
+					rp.FilterDescendantsInstances = ignore
+
+					for _, spot in ipairs(fires) do
+						local origin = center + spot.offset + Vector3.new(0, 60, 0)
+						local hit = workspace:Raycast(origin, Vector3.new(0, -200, 0), rp)
+						if hit then
+							spot.part.Position = hit.Position + Vector3.new(0, 0.5, 0)
+						else
+							spot.part.Position = Vector3.new(origin.X, center.Y - 2.5, origin.Z)
+						end
+					end
+				end
+				task.wait(0.5)
+			end
+		end)
+
+		-- a caixa acompanha o jogador
+		task.spawn(function()
+			while skyParts[plr] == model and model.Parent do
+				local r = plr.Character and plr.Character:FindFirstChild("HumanoidRootPart")
+				if r then
+					local target = r.Position + OFFSET
+					if (model:GetPivot().Position - target).Magnitude > 20 then
+						model:PivotTo(CFrame.new(target))
+					end
+				end
+				task.wait(0.25)
+			end
+		end)
+
+		print("[PouServer] Camisa de " .. plr.Name .. " enviada para o céu: " .. tex)
+	end
+
+	shirtRemote.OnServerEvent:Connect(function(plr, on)
+		if typeof(on) ~= "boolean" then return end
+		-- limite simples para evitar spam
+		local now = os.clock()
+		if lastSky[plr] and now - lastSky[plr] < 2 then return end
+		lastSky[plr] = now
+		setSky(plr, on)
+	end)
+
+	Players.PlayerRemoving:Connect(function(plr)
+		removeSky(plr)
+		lastSky[plr] = nil
+	end)
+
+	------------------------------------------------------------------
+	-- Fantasmas na Cabeça
+	-- Marca o jogador com o atributo "PouGhosts" (replica para todos os clientes,
+	-- que desenham as imagens atrás da cabeça dele).
+	------------------------------------------------------------------
+	local ghostRemote = Instance.new("RemoteEvent")
+	ghostRemote.Name = "PouGhosts"
+	ghostRemote.Parent = ReplicatedStorage
+
+	local ghostGlobal = false
+
+	ghostRemote.OnServerEvent:Connect(function(plr, on)
+		if typeof(on) ~= "boolean" then return end
+		if EFFECTS_FOR_EVERYONE then
+			ghostGlobal = on
+			for _, p in ipairs(Players:GetPlayers()) do
+				p:SetAttribute("PouGhosts", on)
+			end
+		else
+			plr:SetAttribute("PouGhosts", on)
+		end
+	end)
+
+	-- quem entra depois também ganha os fantasmas enquanto estiver ligado
+	Players.PlayerAdded:Connect(function(plr)
+		if EFFECTS_FOR_EVERYONE and ghostGlobal then
+			plr:SetAttribute("PouGhosts", true)
+		end
+	end)
+
+	------------------------------------------------------------------
+	-- Tela RGB
+	-- Marca o jogador com o atributo "PouRGB" (replica para todos os clientes,
+	-- que desenham a cor RGB animada por cima da tela).
+	------------------------------------------------------------------
+	local rgbRemote = Instance.new("RemoteEvent")
+	rgbRemote.Name = "PouRGB"
+	rgbRemote.Parent = ReplicatedStorage
+
+	rgbRemote.OnServerEvent:Connect(function(plr, on)
+		if typeof(on) ~= "boolean" then return end
+		plr:SetAttribute("PouRGB", on)
+	end)
+
+	------------------------------------------------------------------
+	-- Pele preta em chamas
+	-- Deixa o personagem todo preto e pegando fogo (todos veem).
+	------------------------------------------------------------------
+	local burnRemote = Instance.new("RemoteEvent")
+	burnRemote.Name = "PouBurn"
+	burnRemote.Parent = ReplicatedStorage
+
+	local burnOn = {}    -- [player] = true
+	local burnSaved = {} -- [player] = { {instância, propriedade, valor original}, ... }
+	local lastBurn = {}
+
+	local BLACK = Color3.new(0, 0, 0)
+
+	local function clearBurn(plr)
+		local saved = burnSaved[plr]
+		if saved then
+			for _, e in ipairs(saved) do
+				local inst, prop, value = e[1], e[2], e[3]
+				if inst and inst.Parent then
+					pcall(function()
+						inst[prop] = value
+					end)
+				end
+			end
+		end
+		burnSaved[plr] = nil
+
+		local char = plr.Character
+		if char then
+			for _, d in ipairs(char:GetDescendants()) do
+				if d.Name == "PouFire" or d.Name == "PouFireLight" then
+					d:Destroy()
+				end
+			end
+		end
+	end
+
+	local function applyBurn(plr)
+		clearBurn(plr)
+		local char = plr.Character
+		if not char then return end
+
+		local saved = {}
+		burnSaved[plr] = saved
+
+		for _, d in ipairs(char:GetDescendants()) do
+			if d:IsA("BasePart") and d.Name ~= "HumanoidRootPart" then
+				table.insert(saved, { d, "Color", d.Color })
+				d.Color = BLACK
+
+				-- fogo nas partes do corpo
+				if d.Parent == char then
+					local fire = Instance.new("Fire")
+					fire.Name = "PouFire"
+					fire.Size = 6
+					fire.Heat = 10
+					fire.Color = Color3.fromRGB(255, 120, 0)
+					fire.SecondaryColor = Color3.fromRGB(255, 40, 0)
+					fire.Parent = d
+				end
+			elseif d:IsA("Shirt") or d:IsA("Pants") or d:IsA("ShirtGraphic") then
+				table.insert(saved, { d, "Color3", d.Color3 })
+				d.Color3 = BLACK
+			elseif d:IsA("SpecialMesh") then
+				table.insert(saved, { d, "VertexColor", d.VertexColor })
+				d.VertexColor = Vector3.new(0, 0, 0)
+			elseif d:IsA("SurfaceAppearance") then
+				table.insert(saved, { d, "Color", d.Color })
+				d.Color = BLACK
+			end
+		end
+
+		local head = char:FindFirstChild("Head")
+		if head then
+			local light = Instance.new("PointLight")
+			light.Name = "PouFireLight"
+			light.Color = Color3.fromRGB(255, 110, 20)
+			light.Range = 14
+			light.Brightness = 2
+			light.Parent = head
+		end
+	end
+
+	-- se o jogador renascer (ou entrar no jogo) com a opção ligada, aplica de novo
+	local burnGlobal = false
+	local function hookBurnPlayer(plr)
+		if EFFECTS_FOR_EVERYONE and burnGlobal then
+			burnOn[plr] = true
+		end
+		plr.CharacterAppearanceLoaded:Connect(function()
+			if burnOn[plr] then
+				task.wait(0.2)
+				if burnOn[plr] then
+					applyBurn(plr)
+				end
+			end
+		end)
+	end
+	for _, p in ipairs(Players:GetPlayers()) do
+		hookBurnPlayer(p)
+	end
+	Players.PlayerAdded:Connect(hookBurnPlayer)
+
+	burnRemote.OnServerEvent:Connect(function(plr, on)
+		if typeof(on) ~= "boolean" then return end
+		local now = os.clock()
+		if lastBurn[plr] and now - lastBurn[plr] < 0.3 then return end
+		lastBurn[plr] = now
+
+		local targets = { plr }
+		if EFFECTS_FOR_EVERYONE then
+			burnGlobal = on
+			targets = Players:GetPlayers()
+		end
+		for _, p in ipairs(targets) do
+			if on then
+				burnOn[p] = true
+				applyBurn(p)
+			else
+				burnOn[p] = nil
+				clearBurn(p)
+			end
+		end
+	end)
+
+	Players.PlayerRemoving:Connect(function(plr)
+		burnOn[plr] = nil
+		burnSaved[plr] = nil
+		lastBurn[plr] = nil
+	end)
+
+	------------------------------------------------------------------
+	-- Mostrar Imagem
+	-- Quando alguém aperta o botão, a imagem aparece na tela de todos os jogadores.
+	------------------------------------------------------------------
+	local imageRemote = Instance.new("RemoteEvent")
+	imageRemote.Name = "PouImage"
+	imageRemote.Parent = ReplicatedStorage
+
+	local lastImage = {}
+
+	imageRemote.OnServerEvent:Connect(function(plr)
+		local now = os.clock()
+		if lastImage[plr] and now - lastImage[plr] < 2 then return end
+		lastImage[plr] = now
+		if EFFECTS_FOR_EVERYONE then
+			imageRemote:FireAllClients()
+		else
+			imageRemote:FireClient(plr)
+		end
+	end)
+
+	Players.PlayerRemoving:Connect(function(plr)
+		lastImage[plr] = nil
+	end)
+
+	return
+end
 
 local player = Players.LocalPlayer
 
@@ -53,6 +841,207 @@ local function stroke(obj, color, thickness)
 end
 
 ------------------------------------------------------------------
+-- Sons dos botões
+-- Troque os IDs aqui se quiser outros sons (deixe "" para desligar um som).
+------------------------------------------------------------------
+local SoundService = game:GetService("SoundService")
+local SOUND_VOLUME = 0.5
+local SOUNDS = {
+	click = "rbxasset://sounds/clickfast.wav",           -- botões em geral
+	on = "rbxasset://sounds/electronicpingshort.wav",    -- ligar uma função
+	off = "rbxasset://sounds/snap.mp3",                  -- desligar uma função
+	open = "rbxasset://sounds/electronicpingshort.wav",  -- abrir/fechar o Hub
+}
+
+local function playSound(kind)
+	local id = SOUNDS[kind] or SOUNDS.click
+	if not id or id == "" then return end
+	local snd = Instance.new("Sound")
+	snd.Name = "PouUiSound"
+	snd.SoundId = id
+	snd.Volume = SOUND_VOLUME
+	snd.Parent = SoundService
+	snd.Ended:Connect(function()
+		snd:Destroy()
+	end)
+	snd:Play()
+	task.delay(6, function()
+		if snd.Parent then snd:Destroy() end
+	end)
+end
+
+------------------------------------------------------------------
+-- Key System
+-- KEY_SYSTEM = true  -> mostra a tela de key antes do Hub abrir
+-- KEY_SYSTEM = false -> sem tela de key, o Hub abre direto
+------------------------------------------------------------------
+local KEY_SYSTEM = true
+local SCRIPT_KEY = "123pou"
+
+if KEY_SYSTEM then
+	local unlocked = false
+
+	local keyGui = Instance.new("ScreenGui")
+	keyGui.Name = "PouKey"
+	keyGui.ResetOnSpawn = false
+	keyGui.IgnoreGuiInset = true
+	keyGui.DisplayOrder = 100
+	keyGui.Parent = player:WaitForChild("PlayerGui")
+
+	local dim = Instance.new("Frame")
+	dim.Size = UDim2.new(1, 0, 1, 0)
+	dim.BackgroundColor3 = Color3.new(0, 0, 0)
+	dim.BackgroundTransparency = 1
+	dim.BorderSizePixel = 0
+	dim.Parent = keyGui
+
+	local card = Instance.new("Frame")
+	card.AnchorPoint = Vector2.new(0.5, 0.5)
+	card.Position = UDim2.fromScale(0.5, 0.5)
+	card.Size = UDim2.fromOffset(300, 244)
+	card.BackgroundColor3 = THEME.bg
+	card.BorderSizePixel = 0
+	card.Parent = dim
+	corner(card, 16)
+	stroke(card, THEME.accent, 1.5)
+
+	local cardScale = Instance.new("UIScale")
+	cardScale.Scale = 0.8
+	cardScale.Parent = card
+
+	local icon = Instance.new("TextLabel")
+	icon.Size = UDim2.fromOffset(48, 48)
+	icon.AnchorPoint = Vector2.new(0.5, 0)
+	icon.Position = UDim2.new(0.5, 0, 0, 18)
+	icon.BackgroundColor3 = THEME.accent
+	icon.Text = "🔑"
+	icon.TextSize = 24
+	icon.TextColor3 = Color3.new(1, 1, 1)
+	icon.Font = Enum.Font.GothamBold
+	icon.Parent = card
+	corner(icon, 24)
+
+	local keyTitle = Instance.new("TextLabel")
+	keyTitle.Size = UDim2.new(1, 0, 0, 24)
+	keyTitle.Position = UDim2.new(0, 0, 0, 74)
+	keyTitle.BackgroundTransparency = 1
+	keyTitle.Text = "POU HUB"
+	keyTitle.TextColor3 = THEME.text
+	keyTitle.Font = Enum.Font.GothamBold
+	keyTitle.TextSize = 18
+	keyTitle.Parent = card
+
+	local keySub = Instance.new("TextLabel")
+	keySub.Size = UDim2.new(1, 0, 0, 18)
+	keySub.Position = UDim2.new(0, 0, 0, 98)
+	keySub.BackgroundTransparency = 1
+	keySub.Text = "Digite a key para continuar"
+	keySub.TextColor3 = THEME.sub
+	keySub.Font = Enum.Font.Gotham
+	keySub.TextSize = 12
+	keySub.Parent = card
+
+	local keyBox = Instance.new("TextBox")
+	keyBox.Size = UDim2.new(1, -40, 0, 38)
+	keyBox.Position = UDim2.new(0, 20, 0, 128)
+	keyBox.BackgroundColor3 = THEME.card
+	keyBox.Text = ""
+	keyBox.PlaceholderText = "Sua key aqui"
+	keyBox.PlaceholderColor3 = THEME.sub
+	keyBox.TextColor3 = THEME.text
+	keyBox.Font = Enum.Font.GothamSemibold
+	keyBox.TextSize = 14
+	keyBox.ClearTextOnFocus = false
+	keyBox.Parent = card
+	corner(keyBox, 10)
+	local keyBoxStroke = stroke(keyBox, THEME.stroke, 1)
+
+	local keyBtn = Instance.new("TextButton")
+	keyBtn.Size = UDim2.new(1, -40, 0, 38)
+	keyBtn.Position = UDim2.new(0, 20, 0, 176)
+	keyBtn.BackgroundColor3 = THEME.accent
+	keyBtn.Text = "Verificar"
+	keyBtn.TextColor3 = Color3.new(1, 1, 1)
+	keyBtn.Font = Enum.Font.GothamBold
+	keyBtn.TextSize = 14
+	keyBtn.AutoButtonColor = true
+	keyBtn.Parent = card
+	corner(keyBtn, 10)
+
+	local keyStatus = Instance.new("TextLabel")
+	keyStatus.Size = UDim2.new(1, 0, 0, 16)
+	keyStatus.Position = UDim2.new(0, 0, 0, 220)
+	keyStatus.BackgroundTransparency = 1
+	keyStatus.Text = ""
+	keyStatus.TextColor3 = THEME.sub
+	keyStatus.Font = Enum.Font.GothamMedium
+	keyStatus.TextSize = 12
+	keyStatus.Parent = card
+
+	-- animação de entrada
+	TweenService:Create(dim, TweenInfo.new(0.35), { BackgroundTransparency = 0.45 }):Play()
+	TweenService:Create(cardScale, TweenInfo.new(0.4, Enum.EasingStyle.Back, Enum.EasingDirection.Out), {
+		Scale = 1,
+	}):Play()
+
+	local checking = false
+	local function checkKey()
+		if checking or unlocked then return end
+		local typed = string.lower((keyBox.Text:gsub("^%s+", ""):gsub("%s+$", "")))
+		if typed == "" then return end
+		checking = true
+
+		if typed == string.lower(SCRIPT_KEY) then
+			unlocked = true
+			playSound("on")
+			keyStatus.Text = "Key correta!"
+			keyStatus.TextColor3 = Color3.fromRGB(80, 220, 110)
+			keyBoxStroke.Color = Color3.fromRGB(80, 220, 110)
+			task.wait(0.5)
+			TweenService:Create(dim, TweenInfo.new(0.35), { BackgroundTransparency = 1 }):Play()
+			local out = TweenService:Create(cardScale, TweenInfo.new(0.35, Enum.EasingStyle.Back, Enum.EasingDirection.In), {
+				Scale = 0,
+			})
+			out:Play()
+			out.Completed:Wait()
+			keyGui:Destroy()
+		else
+			playSound("off")
+			keyStatus.Text = "Key inválida"
+			keyStatus.TextColor3 = Color3.fromRGB(255, 80, 80)
+			keyBoxStroke.Color = Color3.fromRGB(255, 80, 80)
+			keyBox.Text = ""
+			-- tremidinha
+			local base = card.Position
+			for i = 1, 6 do
+				local dx = (i % 2 == 0) and 8 or -8
+				card.Position = UDim2.new(base.X.Scale, base.X.Offset + dx, base.Y.Scale, base.Y.Offset)
+				task.wait(0.04)
+			end
+			card.Position = base
+			task.wait(0.8)
+			keyBoxStroke.Color = THEME.stroke
+			keyStatus.Text = ""
+			checking = false
+		end
+	end
+
+	keyBtn.MouseButton1Click:Connect(function()
+		playSound("click")
+		task.spawn(checkKey)
+	end)
+	keyBox.FocusLost:Connect(function(enterPressed)
+		if enterPressed then task.spawn(checkKey) end
+	end)
+
+	-- o Hub só continua depois da key certa
+	while not unlocked do
+		task.wait(0.1)
+	end
+	task.wait(0.4)
+end
+
+------------------------------------------------------------------
 -- Idioma + salvar configurações
 ------------------------------------------------------------------
 local HttpService = game:GetService("HttpService")
@@ -74,7 +1063,16 @@ local EN = {
 	["Anti-AFK"] = "Anti-AFK",
 	["Observar Jogador"] = "Spectate Player",
 	["Nomes dos Jogadores"] = "Player Names",
+	["ESP dos Jogadores"] = "Player ESP",
+	["ESP: Cor do Time"] = "ESP: Team Color",
+	["Cor do ESP"] = "ESP color",
+	["Camisa no Céu"] = "Sky Shirt",
+	["Fantasmas na Cabeça"] = "Head Ghosts",
+	["Pele Preta em Chamas"] = "Black Burning Skin",
 	["Vida dos Jogadores"] = "Player Health",
+	["Tela RGB"] = "RGB Screen",
+	["Mostrar Imagem"] = "Show Image",
+	["Mostrar"] = "Show",
 	["Teleporte"] = "Teleport",
 	["Teleporte por Clique"] = "Click Teleport",
 	["Sem Animação no Teleporte"] = "No Teleport Animation",
@@ -99,7 +1097,7 @@ local EN = {
 	["Cor própria: #FF8800 + Enter"] = "Custom color: #FF8800 + Enter",
 	["Cor inválida (use #RRGGBB)"] = "Invalid color (use #RRGGBB)",
 	["Arraste ou digite • RightShift abre/fecha"] = "Drag or type • RightShift opens/closes",
-	["A opção de invisibilidade e invencível não funcionarão em outros jogos"] = "The invisibility and invincible options will not work in other games",
+	["As opções invisibilidade, invencível, camisa no céu, fantasmas e pele em chamas não irão funcionar em outros jogos que não são o seu"] = "The invisibility, invincible, sky shirt, ghosts and burning skin options will not work in games that are not yours",
 	["criado por Claude e Pou999kaka02"] = "created by Claude and Pou999kaka02",
 }
 
@@ -133,7 +1131,7 @@ local function applyLanguage()
 	for _, h in ipairs(langHooks) do pcall(h) end
 end
 
--- Salvar: usa arquivo (executores com writefile) ou o servidor (PouServer.lua + DataStore)
+-- Salvar: usa arquivo (executores com writefile) ou o servidor (parte do servidor + DataStore)
 local okEnv, genv = pcall(getfenv)
 if not okEnv or type(genv) ~= "table" then genv = {} end
 local wf, rf, isf = genv.writefile, genv.readfile, genv.isfile
@@ -422,6 +1420,7 @@ local function createFeature(name, cfg)
 		persist()
 	end
 	switch.MouseButton1Click:Connect(function()
+		playSound(state and "off" or "on")
 		setState(not state)
 	end)
 
@@ -638,7 +1637,7 @@ end)
 
 ------------------------------------------------------------------
 -- Invisibilidade
--- Os outros jogadores veem você invisível (precisa do PouServer.lua).
+-- Os outros jogadores veem você invisível (precisa da parte do servidor deste arquivo).
 -- Para você, o personagem fica um pouco transparente.
 ------------------------------------------------------------------
 local INVIS_SELF = 0.5
@@ -972,7 +1971,7 @@ createFeature("Luz Total", {
 	end,
 })
 
--- Invencível (precisa do PouServer.lua)
+-- Invencível (precisa da parte do servidor deste arquivo)
 local godEnabled = false
 local godRemote = nil
 task.spawn(function()
@@ -1113,8 +2112,8 @@ do
 	specLabel.Parent = specCard
 	refreshSpecLabel()
 
-	prevBtn.MouseButton1Click:Connect(function() cycle(-1) end)
-	nextBtn.MouseButton1Click:Connect(function() cycle(1) end)
+	prevBtn.MouseButton1Click:Connect(function() playSound("click") cycle(-1) end)
+	nextBtn.MouseButton1Click:Connect(function() playSound("click") cycle(1) end)
 	langHooks[#langHooks + 1] = refreshSpecLabel
 
 	Players.PlayerRemoving:Connect(function(p)
@@ -1146,6 +2145,8 @@ end
 ------------------------------------------------------------------
 do
 	local showNames, showHealth = false, false
+	local showEsp, useTeam = false, false
+	local espColor = Color3.fromRGB(255, 70, 70)
 	local espData = {} -- [player] = { gui, name, back, fill, hpText }
 
 	local function removeEsp(plr)
@@ -1170,6 +2171,15 @@ do
 		bb.StudsOffset = Vector3.new(0, 2.8, 0)
 		bb.MaxDistance = 3000
 		bb.Parent = head
+
+		local hl = Instance.new("Highlight")
+		hl.Name = "PouHL"
+		hl.Adornee = char
+		hl.FillTransparency = 0.65
+		hl.OutlineTransparency = 0
+		hl.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+		hl.Enabled = false
+		hl.Parent = bb
 
 		local nameL = Instance.new("TextLabel")
 		nameL.Size = UDim2.new(1, 0, 0, 16)
@@ -1209,16 +2219,25 @@ do
 		hpT.Text = ""
 		hpT.Parent = bb
 
-		espData[plr] = { gui = bb, name = nameL, back = back, fill = fill, hpText = hpT }
+		espData[plr] = { gui = bb, hl = hl, name = nameL, back = back, fill = fill, hpText = hpT }
 	end
 
 	local function updateEsp(plr, e)
+		local col = espColor
+		if useTeam and plr.Team then col = plr.TeamColor.Color end
+		e.hl.Enabled = showEsp
+		if showEsp then
+			e.hl.FillColor = col
+			e.hl.OutlineColor = col
+		end
+
 		local any = showNames or showHealth
 		e.gui.Enabled = any
 		if not any then return end
 
 		local hum = plr.Character and plr.Character:FindFirstChildOfClass("Humanoid")
 
+		e.name.TextColor3 = showEsp and col or Color3.new(1, 1, 1)
 		e.name.Visible = showNames
 		if showNames then
 			local dist = ""
@@ -1252,7 +2271,7 @@ do
 		acc += dt
 		if acc < 0.12 then return end
 		acc = 0
-		local any = showNames or showHealth
+		local any = showNames or showHealth or showEsp
 		for _, plr in ipairs(Players:GetPlayers()) do
 			if plr ~= player then
 				local e = espData[plr]
@@ -1272,6 +2291,11 @@ do
 
 	Players.PlayerRemoving:Connect(removeEsp)
 
+	createFeature("ESP dos Jogadores", {
+		onToggle = function(on)
+			showEsp = on
+		end,
+	})
 	createFeature("Nomes dos Jogadores", {
 		onToggle = function(on)
 			showNames = on
@@ -1282,6 +2306,472 @@ do
 			showHealth = on
 		end,
 	})
+	createFeature("ESP: Cor do Time", {
+		onToggle = function(on)
+			useTeam = on
+		end,
+	})
+
+	-- Cor do ESP (cores prontas + cor própria em hex)
+	local colorCard = Instance.new("Frame")
+	colorCard.Size = UDim2.new(1, -4, 0, 120)
+	colorCard.BackgroundColor3 = THEME.card
+	colorCard.BorderSizePixel = 0
+	colorCard.LayoutOrder = nextOrder()
+	colorCard.Parent = scroll
+	corner(colorCard, 10)
+	stroke(colorCard, THEME.stroke, 1)
+
+	local colorLabel = Instance.new("TextLabel")
+	colorLabel.Size = UDim2.new(1, -28, 0, 22)
+	colorLabel.Position = UDim2.new(0, 14, 0, 8)
+	colorLabel.BackgroundTransparency = 1
+	colorLabel.TextXAlignment = Enum.TextXAlignment.Left
+	colorLabel.TextColor3 = THEME.text
+	colorLabel.Font = Enum.Font.GothamSemibold
+	colorLabel.TextSize = 14
+	colorLabel.Parent = colorCard
+	reg(colorLabel, "Cor do ESP")
+
+	local espPalette = {
+		Color3.fromRGB(255, 70, 70),
+		Color3.fromRGB(255, 150, 50),
+		Color3.fromRGB(250, 220, 60),
+		Color3.fromRGB(80, 220, 110),
+		Color3.fromRGB(60, 200, 255),
+		Color3.fromRGB(180, 100, 255),
+	}
+	local espSwatches = {}
+	local function refreshEspSel()
+		for _, s in ipairs(espSwatches) do
+			s.stroke.Transparency = (s.color == espColor) and 0 or 1
+		end
+	end
+	local function setEspColor(c)
+		espColor = c
+		Settings.espColor = {
+			math.floor(c.R * 255 + 0.5),
+			math.floor(c.G * 255 + 0.5),
+			math.floor(c.B * 255 + 0.5),
+		}
+		saveSoon()
+		refreshEspSel()
+	end
+
+	for i, c in ipairs(espPalette) do
+		local b = Instance.new("TextButton")
+		b.Size = UDim2.fromOffset(30, 30)
+		b.Position = UDim2.new(0, 14 + (i - 1) * 39, 0, 36)
+		b.BackgroundColor3 = c
+		b.Text = ""
+		b.AutoButtonColor = true
+		b.Parent = colorCard
+		b:SetAttribute("NoRecolor", true)
+		corner(b, 15)
+		local st = stroke(b, Color3.new(1, 1, 1), 2)
+		st.Transparency = 1
+		espSwatches[#espSwatches + 1] = { color = c, stroke = st }
+		b.MouseButton1Click:Connect(function()
+			playSound("click")
+			setEspColor(c)
+		end)
+	end
+
+	local espHex = Instance.new("TextBox")
+	espHex.Size = UDim2.new(1, -24, 0, 30)
+	espHex.Position = UDim2.new(0, 12, 0, 76)
+	espHex.BackgroundColor3 = THEME.bg
+	espHex.Text = ""
+	espHex.PlaceholderColor3 = THEME.sub
+	espHex.TextColor3 = THEME.text
+	espHex.Font = Enum.Font.Gotham
+	espHex.TextSize = 12
+	espHex.ClearTextOnFocus = false
+	espHex.Parent = colorCard
+	espHex:SetAttribute("NoRecolor", true)
+	corner(espHex, 8)
+	stroke(espHex, THEME.stroke, 1)
+	reg(espHex, "Cor própria: #FF8800 + Enter", "PlaceholderText")
+
+	espHex.FocusLost:Connect(function()
+		local txt = espHex.Text:gsub("%s", "")
+		if txt == "" then return end
+		local ok, c = pcall(Color3.fromHex, txt)
+		if ok and typeof(c) == "Color3" then
+			setEspColor(c)
+		else
+			espHex.PlaceholderText = tr("Cor inválida (use #RRGGBB)")
+		end
+		espHex.Text = ""
+	end)
+
+	refreshEspSel()
+	restoreQueue[#restoreQueue + 1] = function()
+		local a = Settings.espColor
+		if type(a) == "table" and type(a[1]) == "number" and type(a[2]) == "number" and type(a[3]) == "number" then
+			espColor = Color3.fromRGB(a[1], a[2], a[3])
+			refreshEspSel()
+		end
+	end
+end
+
+------------------------------------------------------------------
+-- Camisa no céu (precisa da parte do servidor deste arquivo)
+------------------------------------------------------------------
+local shirtEnabled = false
+local shirtRemote = nil
+task.spawn(function()
+	shirtRemote = ReplicatedStorage:WaitForChild("PouShirtSky", 5)
+end)
+createFeature("Camisa no Céu", {
+	onToggle = function(on)
+		shirtEnabled = on
+		if shirtRemote then
+			shirtRemote:FireServer(on)
+		end
+	end,
+})
+
+------------------------------------------------------------------
+-- Fantasmas na Cabeça (precisa da parte do servidor deste arquivo para todos verem)
+-- Imagens pequenas aparecem atrás da cabeça, ficam no mundo (então
+-- ficam para trás quando o jogador anda), flutuam para cima e somem.
+-- Quem liga a opção ganha o atributo "PouGhosts" (replicado pelo servidor)
+-- e todos os clientes desenham o efeito nesse jogador.
+------------------------------------------------------------------
+do
+	local GHOST_DECAL_ID = 1847902752
+
+	local INCLUDE_SELF = true      -- também aparece atrás da sua cabeça
+	local SPAWN_INTERVAL = 0.1     -- segundos entre cada rodada de imagens
+	local EXTRA_WHEN_MOVING = 2    -- imagens extras por rodada quando anda
+	local MAX_PER_PLAYER = 40      -- limite de imagens ao mesmo tempo por jogador
+	local SIZE_MIN, SIZE_MAX = 0.8, 1.4
+	local RISE_MIN, RISE_MAX = 3.5, 6
+	local LIFETIME_MIN, LIFETIME_MAX = 1.8, 3
+	local MAX_DISTANCE = 150
+
+	local ghostImage = "rbxthumb://type=Asset&id=" .. GHOST_DECAL_ID .. "&w=420&h=420"
+	local ghostRng = Random.new()
+	local ghostList = {} -- [player] = { [part] = true }
+	local ghostCount = {} -- [player] = quantidade
+	local ghostAcc = 0
+
+	local ghostFolder = workspace:FindFirstChild("PouGhostFolder")
+	if not ghostFolder then
+		ghostFolder = Instance.new("Folder")
+		ghostFolder.Name = "PouGhostFolder"
+		ghostFolder.Parent = workspace
+	end
+
+	local ghostRemote = nil
+	task.spawn(function()
+		ghostRemote = ReplicatedStorage:WaitForChild("PouGhosts", 5)
+	end)
+
+	local function clearGhosts(plr)
+		local list = ghostList[plr]
+		if list then
+			for part in pairs(list) do
+				part:Destroy()
+			end
+		end
+		ghostList[plr] = nil
+		ghostCount[plr] = 0
+	end
+
+	local function spawnGhost(plr, head, root)
+		local look = head.CFrame.LookVector
+		local right = head.CFrame.RightVector
+
+		-- nasce atrás da cabeça e fica PARADO no mundo: se o jogador anda, a imagem fica para trás
+		local startPos = head.Position
+			- look * ghostRng:NextNumber(0.6, 1.5)
+			+ right * ghostRng:NextNumber(-1.6, 1.6)
+			+ Vector3.new(0, ghostRng:NextNumber(0.4, 1.6), 0)
+		local endPos = startPos + Vector3.new(
+			ghostRng:NextNumber(-1, 1),
+			ghostRng:NextNumber(RISE_MIN, RISE_MAX),
+			ghostRng:NextNumber(-1, 1)
+		)
+		local size = ghostRng:NextNumber(SIZE_MIN, SIZE_MAX)
+		local life = ghostRng:NextNumber(LIFETIME_MIN, LIFETIME_MAX)
+
+		local part = Instance.new("Part")
+		part.Name = "PouGhost"
+		part.Anchored = true
+		part.CanCollide = false
+		part.CanQuery = false
+		part.CanTouch = false
+		part.CastShadow = false
+		part.Transparency = 1
+		part.Size = Vector3.new(0.2, 0.2, 0.2)
+		part.Position = startPos
+		part.Parent = ghostFolder
+
+		local gui = Instance.new("BillboardGui")
+		gui.Adornee = part
+		gui.Size = UDim2.new(0, 0, 0, 0)
+		gui.AlwaysOnTop = false
+		gui.LightInfluence = 0
+		gui.MaxDistance = MAX_DISTANCE
+		gui.ResetOnSpawn = false
+		gui.Parent = part
+
+		local img = Instance.new("ImageLabel")
+		img.Size = UDim2.fromScale(1, 1)
+		img.BackgroundTransparency = 1
+		img.Image = ghostImage
+		img.ImageTransparency = 1
+		img.Rotation = ghostRng:NextNumber(-20, 20)
+		img.Parent = gui
+
+		ghostList[plr] = ghostList[plr] or {}
+		ghostList[plr][part] = true
+		ghostCount[plr] = (ghostCount[plr] or 0) + 1
+
+		local popTime = life * 0.25
+		TweenService:Create(gui, TweenInfo.new(popTime, Enum.EasingStyle.Back, Enum.EasingDirection.Out), {
+			Size = UDim2.new(size, 0, size, 0),
+		}):Play()
+		TweenService:Create(img, TweenInfo.new(popTime), { ImageTransparency = 0 }):Play()
+		TweenService:Create(part, TweenInfo.new(life, Enum.EasingStyle.Sine, Enum.EasingDirection.Out), {
+			Position = endPos,
+		}):Play()
+		TweenService:Create(img, TweenInfo.new(life, Enum.EasingStyle.Sine), {
+			Rotation = img.Rotation + ghostRng:NextNumber(-25, 25),
+		}):Play()
+
+		task.delay(life * 0.6, function()
+			if not part.Parent then return end
+			local outTime = life * 0.4
+			TweenService:Create(img, TweenInfo.new(outTime), { ImageTransparency = 1 }):Play()
+			TweenService:Create(gui, TweenInfo.new(outTime), {
+				Size = UDim2.new(size * 0.4, 0, size * 0.4, 0),
+			}):Play()
+		end)
+
+		task.delay(life, function()
+			if ghostList[plr] then ghostList[plr][part] = nil end
+			ghostCount[plr] = math.max(0, (ghostCount[plr] or 1) - 1)
+			part:Destroy()
+		end)
+	end
+
+	-- roda sempre: desenha o efeito em todo jogador que tem o atributo PouGhosts ligado
+	RunService.Heartbeat:Connect(function(dt)
+		ghostAcc += dt
+		if ghostAcc < SPAWN_INTERVAL then return end
+		ghostAcc = 0
+
+		local myChar = player.Character
+		local myRoot = myChar and myChar:FindFirstChild("HumanoidRootPart")
+
+		for _, plr in ipairs(Players:GetPlayers()) do
+			local enabled = plr:GetAttribute("PouGhosts") == true
+				and (plr ~= player or INCLUDE_SELF)
+			if not enabled then
+				if ghostList[plr] then clearGhosts(plr) end
+				continue
+			end
+
+			local char = plr.Character
+			local head = char and char:FindFirstChild("Head")
+			local root = char and char:FindFirstChild("HumanoidRootPart")
+			if not head or not root then continue end
+			if myRoot and (head.Position - myRoot.Position).Magnitude > MAX_DISTANCE then continue end
+
+			local v = root.AssemblyLinearVelocity
+			local moving = Vector3.new(v.X, 0, v.Z).Magnitude > 3
+			local amount = 1 + (moving and EXTRA_WHEN_MOVING or 0)
+
+			for _ = 1, amount do
+				if (ghostCount[plr] or 0) >= MAX_PER_PLAYER then break end
+				spawnGhost(plr, head, root)
+			end
+		end
+	end)
+
+	Players.PlayerRemoving:Connect(function(plr)
+		clearGhosts(plr)
+		ghostList[plr] = nil
+		ghostCount[plr] = nil
+	end)
+
+	createFeature("Fantasmas na Cabeça", {
+		onToggle = function(on)
+			-- liga localmente na hora e avisa o servidor para todos verem
+			player:SetAttribute("PouGhosts", on)
+			task.spawn(function()
+				local r = ghostRemote or ReplicatedStorage:WaitForChild("PouGhosts", 5)
+				if r then r:FireServer(on) end
+			end)
+			if not on then clearGhosts(player) end
+		end,
+	})
+end
+
+------------------------------------------------------------------
+-- Pele Preta em Chamas (precisa da parte do servidor deste arquivo)
+-- Deixa todos os personagens pretos e pegando fogo (para todos verem).
+------------------------------------------------------------------
+do
+	local burnRemote = nil
+	task.spawn(function()
+		burnRemote = ReplicatedStorage:WaitForChild("PouBurn", 5)
+	end)
+	createFeature("Pele Preta em Chamas", {
+		onToggle = function(on)
+			task.spawn(function()
+				local r = burnRemote or ReplicatedStorage:WaitForChild("PouBurn", 5)
+				if r then r:FireServer(on) end
+			end)
+		end,
+	})
+end
+
+------------------------------------------------------------------
+-- Tela RGB (todos veem) e Mostrar Imagem (aparece e some sozinha)
+------------------------------------------------------------------
+do
+	-- Tela RGB: cor animada e semi-transparente por cima da tela de todos
+	local RGB_BASE = 0.6   -- transparência base (menor = mais forte)
+	local RGB_PULSE = 0.08 -- quanto a transparência "respira"
+	local RGB_SPEED = 0.35 -- velocidade da troca de cores
+
+	local rgbGui = Instance.new("ScreenGui")
+	rgbGui.Name = "PouRGB"
+	rgbGui.ResetOnSpawn = false
+	rgbGui.IgnoreGuiInset = true
+	rgbGui.DisplayOrder = 5
+	rgbGui.Parent = player:WaitForChild("PlayerGui")
+
+	local overlay = Instance.new("Frame")
+	overlay.Size = UDim2.new(1, 0, 1, 0)
+	overlay.BorderSizePixel = 0
+	overlay.Active = false
+	overlay.Visible = false
+	overlay.Parent = rgbGui
+
+	local rgbRemote = nil
+	task.spawn(function()
+		rgbRemote = ReplicatedStorage:WaitForChild("PouRGB", 5)
+	end)
+
+	RunService.RenderStepped:Connect(function()
+		local any = false
+		for _, plr in ipairs(Players:GetPlayers()) do
+			if plr:GetAttribute("PouRGB") == true then
+				any = true
+				break
+			end
+		end
+		overlay.Visible = any
+		if any then
+			local t = os.clock()
+			overlay.BackgroundColor3 = Color3.fromHSV((t * RGB_SPEED) % 1, 1, 1)
+			overlay.BackgroundTransparency = RGB_BASE + math.sin(t * 3) * RGB_PULSE
+		end
+	end)
+
+	createFeature("Tela RGB", {
+		onToggle = function(on)
+			player:SetAttribute("PouRGB", on)
+			task.spawn(function()
+				local r = rgbRemote or ReplicatedStorage:WaitForChild("PouRGB", 5)
+				if r then r:FireServer(on) end
+			end)
+		end,
+	})
+
+	-- Mostrar Imagem: aperta o botão, a imagem aparece e some depois de alguns segundos
+	local IMAGE_ID = 8425069728
+	local SHOW_TIME = 1.5 -- segundos na tela
+
+	local imgGui = Instance.new("ScreenGui")
+	imgGui.Name = "PouImage"
+	imgGui.ResetOnSpawn = false
+	imgGui.IgnoreGuiInset = true
+	imgGui.DisplayOrder = 40
+	imgGui.Parent = player:WaitForChild("PlayerGui")
+
+	local imgCard = Instance.new("Frame")
+	imgCard.Size = UDim2.new(1, -4, 0, 48)
+	imgCard.BackgroundColor3 = THEME.card
+	imgCard.BorderSizePixel = 0
+	imgCard.LayoutOrder = nextOrder()
+	imgCard.Parent = scroll
+	corner(imgCard, 10)
+	stroke(imgCard, THEME.stroke, 1)
+
+	local imgLabel = Instance.new("TextLabel")
+	imgLabel.Size = UDim2.new(1, -130, 0, 46)
+	imgLabel.Position = UDim2.new(0, 14, 0, 0)
+	imgLabel.BackgroundTransparency = 1
+	reg(imgLabel, "Mostrar Imagem")
+	imgLabel.TextXAlignment = Enum.TextXAlignment.Left
+	imgLabel.TextColor3 = THEME.text
+	imgLabel.Font = Enum.Font.GothamSemibold
+	imgLabel.TextSize = 14
+	imgLabel.Parent = imgCard
+
+	local imgBtn = Instance.new("TextButton")
+	imgBtn.Size = UDim2.fromOffset(96, 28)
+	imgBtn.Position = UDim2.new(1, -108, 0, 10)
+	imgBtn.BackgroundColor3 = THEME.accent
+	reg(imgBtn, "Mostrar")
+	imgBtn.TextColor3 = THEME.text
+	imgBtn.Font = Enum.Font.GothamBold
+	imgBtn.TextSize = 12
+	imgBtn.AutoButtonColor = true
+	imgBtn.Parent = imgCard
+	corner(imgBtn, 8)
+
+	local showing = false
+
+	local function showImageNow()
+		if showing then return end
+		showing = true
+
+		local img = Instance.new("ImageLabel")
+		img.AnchorPoint = Vector2.new(0.5, 0.5)
+		img.Position = UDim2.fromScale(0.5, 0.5)
+		img.Size = UDim2.fromScale(1, 1)
+		img.BackgroundTransparency = 1
+		img.Active = false
+		img.Image = "rbxthumb://type=Asset&id=" .. IMAGE_ID .. "&w=420&h=420"
+		img.ScaleType = Enum.ScaleType.Crop
+		img.ImageTransparency = 1
+		img.Parent = imgGui
+
+		TweenService:Create(img, TweenInfo.new(0.12), { ImageTransparency = 0 }):Play()
+		task.delay(SHOW_TIME, function()
+			local out = TweenService:Create(img, TweenInfo.new(0.15), { ImageTransparency = 1 })
+			out:Play()
+			out.Completed:Wait()
+			img:Destroy()
+			showing = false
+		end)
+	end
+
+	-- O servidor manda a imagem para a tela de todos os jogadores (PouServer)
+	local imageRemote = nil
+	task.spawn(function()
+		imageRemote = ReplicatedStorage:WaitForChild("PouImage", 5)
+		if imageRemote then
+			imageRemote.OnClientEvent:Connect(showImageNow)
+		end
+	end)
+
+	imgBtn.MouseButton1Click:Connect(function()
+		playSound("click")
+		if showing then return end
+		if imageRemote then
+			imageRemote:FireServer()
+		else
+			showImageNow() -- sem servidor: aparece só para você
+		end
+	end)
 end
 
 ------------------------------------------------------------------
@@ -1348,6 +2838,7 @@ do
 		b.AutoButtonColor = true
 		b.Parent = parent
 		corner(b, 8)
+		b.MouseButton1Click:Connect(function() playSound("click") end)
 		return b
 	end
 
@@ -1613,6 +3104,7 @@ do
 		local del = makeButton(row, "✕", UDim2.new(1, -32, 0.5, -13), UDim2.fromOffset(26, 26), THEME.off)
 
 		go.MouseButton1Click:Connect(function()
+			playSound("click")
 			task.spawn(doTeleport, loc.cf)
 		end)
 		del.MouseButton1Click:Connect(function()
@@ -2172,6 +3664,7 @@ do
 		table.insert(swatches, { color = color, stroke = st })
 
 		b.MouseButton1Click:Connect(function()
+			playSound("click")
 			applyAccent(color)
 			refreshSelection()
 		end)
@@ -2334,6 +3827,7 @@ do
 		end
 	end
 	fontBtn.MouseButton1Click:Connect(function()
+		playSound("click")
 		setFontIdx(fontIdx % #FONTS + 1)
 		Settings.font = fontIdx
 		saveSoon()
@@ -2398,8 +3892,8 @@ do
 		refreshLang()
 		saveSoon()
 	end
-	btnPT.MouseButton1Click:Connect(function() setLanguage("pt") end)
-	btnEN.MouseButton1Click:Connect(function() setLanguage("en") end)
+	btnPT.MouseButton1Click:Connect(function() playSound("click") setLanguage("pt") end)
+	btnEN.MouseButton1Click:Connect(function() playSound("click") setLanguage("en") end)
 	refreshLang()
 
 	-- Tamanho da Gui (mantém o centro no lugar)
@@ -2455,9 +3949,9 @@ do
 
 	-- aviso sobre invisibilidade e invencível (logo abaixo do hint)
 	local note = Instance.new("TextLabel")
-	note.Size = UDim2.new(1, -4, 0, 30)
+	note.Size = UDim2.new(1, -4, 0, 46)
 	note.BackgroundTransparency = 1
-	reg(note, "A opção de invisibilidade e invencível não funcionarão em outros jogos")
+	reg(note, "As opções invisibilidade, invencível, camisa no céu, fantasmas e pele em chamas não irão funcionar em outros jogos que não são o seu")
 	note.TextColor3 = THEME.sub
 	note.Font = Enum.Font.Gotham
 	note.TextSize = 11
@@ -2470,6 +3964,7 @@ end
 UserInputService.InputBegan:Connect(function(input, gp)
 	if gp then return end
 	if input.KeyCode == Enum.KeyCode.RightShift then
+		playSound("open")
 		task.spawn(runGenie, hubOpen)
 	end
 end)
@@ -2553,6 +4048,7 @@ UserInputService.InputEnded:Connect(function(input)
 		bubbleDrag = false
 		bubbleInput = nil
 		if bubbleMoved < 8 then
+			playSound("open")
 			task.spawn(runGenie, hubOpen)
 		else
 			Settings.bubble = { math.floor(bubblePos.X), math.floor(bubblePos.Y) }
@@ -2616,12 +4112,13 @@ task.spawn(function()
 	end
 	restoring = false
 
-	-- Invencível / Invisibilidade precisam do PouServer: reenvia quando ele estiver pronto
+	-- Invencível / Invisibilidade precisam da parte do servidor: reenvia quando ele estiver pronto
 	local w = 0
-	while (godRemote == nil or invisRemote == nil) and w < 6 do
+	while (godRemote == nil or invisRemote == nil or shirtRemote == nil) and w < 6 do
 		w += task.wait(0.25)
 	end
 	if godEnabled and godRemote then godRemote:FireServer(true) end
+	if shirtEnabled and shirtRemote then shirtRemote:FireServer(true) end
 	if invisEnabled and invisRemote then
 		captureOriginals()
 		invisRemote:FireServer(true)
