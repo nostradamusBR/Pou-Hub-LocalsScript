@@ -74,12 +74,23 @@ frame.Parent = gui
 corner(frame, 14)
 stroke(frame, THEME.stroke, 1.5)
 
+-- Contêiner interno com UIScale (permite mudar o tamanho da Gui)
+local content = Instance.new("Frame")
+content.Name = "Content"
+content.Size = FULL_SIZE
+content.BackgroundTransparency = 1
+content.BorderSizePixel = 0
+content.Parent = frame
+local guiScaleObj = Instance.new("UIScale")
+guiScaleObj.Parent = content
+local guiScale = 1
+
 -- Barra de título
 local titleBar = Instance.new("Frame")
 titleBar.Size = UDim2.new(1, 0, 0, 40)
 titleBar.BackgroundColor3 = THEME.bar
 titleBar.BorderSizePixel = 0
-titleBar.Parent = frame
+titleBar.Parent = content
 corner(titleBar, 14)
 
 -- tampa os cantos de baixo da barra (deixa só os de cima arredondados)
@@ -166,7 +177,7 @@ scroll.ScrollingDirection = Enum.ScrollingDirection.Y
 scroll.ScrollBarThickness = 5
 scroll.ScrollBarImageColor3 = THEME.accent
 scroll.ScrollBarImageTransparency = 0
-scroll.Parent = frame
+scroll.Parent = content
 
 local layout = Instance.new("UIListLayout")
 layout.Padding = UDim.new(0, 8)
@@ -191,6 +202,22 @@ end
 -- Criador de funções (cartão com switch + slider + caixa de texto)
 ------------------------------------------------------------------
 local activeSlider = nil
+local activeSliderInput = nil
+
+-- Ajuda a seguir UM dedo (ou o mouse) específico, ignorando os outros dedos
+local function inputMatches(started, input)
+	if not started then return false end
+	if started.UserInputType == Enum.UserInputType.Touch then
+		return input == started
+	end
+	return input.UserInputType == Enum.UserInputType.MouseMovement
+end
+local function sameInput(started, ended)
+	if not started then return false end
+	if started == ended then return true end
+	return started.UserInputType == Enum.UserInputType.MouseButton1
+		and ended.UserInputType == Enum.UserInputType.MouseButton1
+end
 local TWEEN = TweenInfo.new(0.18, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
 
 local function createFeature(name, cfg)
@@ -253,6 +280,8 @@ local function createFeature(name, cfg)
 
 	-- Slider
 	local value = cfg.initial
+	local minV = cfg.min or 0
+	local span = math.max(cfg.max - minV, 1)
 	local hit = Instance.new("TextButton")
 	hit.Size = UDim2.new(1, -90, 0, 26)
 	hit.Position = UDim2.new(0, 14, 0, 50)
@@ -270,7 +299,7 @@ local function createFeature(name, cfg)
 	corner(track, 3)
 
 	local fill = Instance.new("Frame")
-	fill.Size = UDim2.new(value / cfg.max, 0, 1, 0)
+	fill.Size = UDim2.new((value - minV) / span, 0, 1, 0)
 	fill.BackgroundColor3 = THEME.accent
 	fill.BorderSizePixel = 0
 	fill.Parent = track
@@ -279,7 +308,7 @@ local function createFeature(name, cfg)
 	local thumb = Instance.new("Frame")
 	thumb.Size = UDim2.fromOffset(14, 14)
 	thumb.AnchorPoint = Vector2.new(0.5, 0.5)
-	thumb.Position = UDim2.new(value / cfg.max, 0, 0.5, 0)
+	thumb.Position = UDim2.new((value - minV) / span, 0, 0.5, 0)
 	thumb.BackgroundColor3 = Color3.new(1, 1, 1)
 	thumb.BorderSizePixel = 0
 	thumb.ZIndex = 2
@@ -303,9 +332,9 @@ local function createFeature(name, cfg)
 	stroke(box, THEME.stroke, 1)
 
 	local function setValue(v, fire)
-		v = math.clamp(math.floor(v + 0.5), 0, cfg.max)
+		v = math.clamp(math.floor(v + 0.5), minV, cfg.max)
 		value = v
-		local rel = v / cfg.max
+		local rel = (v - minV) / span
 		fill.Size = UDim2.new(rel, 0, 1, 0)
 		thumb.Position = UDim2.new(rel, 0, 0.5, 0)
 		box.Text = tostring(v)
@@ -316,13 +345,14 @@ local function createFeature(name, cfg)
 
 	local function updateFromX(x)
 		local rel = math.clamp((x - track.AbsolutePosition.X) / track.AbsoluteSize.X, 0, 1)
-		setValue(rel * cfg.max, true)
+		setValue(minV + rel * span, true)
 	end
 
 	hit.InputBegan:Connect(function(input)
 		if input.UserInputType == Enum.UserInputType.MouseButton1
 			or input.UserInputType == Enum.UserInputType.Touch then
 			activeSlider = updateFromX
+			activeSliderInput = input
 			scroll.ScrollingEnabled = false
 			updateFromX(input.Position.X)
 		end
@@ -638,6 +668,8 @@ local freecamEnabled, freecamSpeed = false, 40
 local fcYaw, fcPitch, fcPos = 0, 0, Vector3.zero
 local rightHeld = false
 local FC_SENS = 0.004
+local fcSensMul = 1
+local camTouches = {} -- dedos que começaram fora de qualquer botão/joystick
 
 local function startFreecam()
 	local cam = workspace.CurrentCamera
@@ -654,6 +686,7 @@ local function stopFreecam()
 	local cam = workspace.CurrentCamera
 	cam.CameraType = Enum.CameraType.Custom
 	UserInputService.MouseBehavior = Enum.MouseBehavior.Default
+	table.clear(camTouches)
 	local hum = getHumanoid()
 	if hum then cam.CameraSubject = hum end
 	local root = getRootPart()
@@ -672,10 +705,30 @@ createFeature("Câmera Livre", {
 	end,
 })
 
-UserInputService.InputBegan:Connect(function(input)
+local fcSensOn, fcSensVal = false, 100
+createFeature("Sensibilidade da Câmera", {
+	min = 10,
+	max = 300,
+	initial = fcSensVal,
+	onToggle = function(on)
+		fcSensOn = on
+		fcSensMul = on and fcSensVal / 100 or 1
+	end,
+	onChange = function(v)
+		fcSensVal = v
+		if fcSensOn then fcSensMul = v / 100 end
+	end,
+})
+
+UserInputService.InputBegan:Connect(function(input, gp)
 	if input.UserInputType == Enum.UserInputType.MouseButton2 then rightHeld = true end
+	-- Só vira "dedo da câmera" se tocou numa área livre (não no joystick, nem na Gui, nem na bolinha)
+	if input.UserInputType == Enum.UserInputType.Touch and not gp then
+		camTouches[input] = true
+	end
 end)
 UserInputService.InputEnded:Connect(function(input)
+	camTouches[input] = nil
 	if input.UserInputType == Enum.UserInputType.MouseButton2 then
 		rightHeld = false
 		if freecamEnabled then
@@ -683,12 +736,12 @@ UserInputService.InputEnded:Connect(function(input)
 		end
 	end
 end)
--- Toque (celular): arrastar o dedo gira a câmera
-UserInputService.InputChanged:Connect(function(input, gp)
+-- Toque (celular): só os dedos livres giram a câmera (o dedo do joystick não mexe mais nela)
+UserInputService.InputChanged:Connect(function(input)
 	if not freecamEnabled then return end
-	if input.UserInputType == Enum.UserInputType.Touch and not gp then
-		fcYaw -= input.Delta.X * 0.005
-		fcPitch = math.clamp(fcPitch - input.Delta.Y * 0.005, -1.5, 1.5)
+	if input.UserInputType == Enum.UserInputType.Touch and camTouches[input] then
+		fcYaw -= input.Delta.X * 0.005 * fcSensMul
+		fcPitch = math.clamp(fcPitch - input.Delta.Y * 0.005 * fcSensMul, -1.5, 1.5)
 	end
 end)
 
@@ -703,8 +756,8 @@ RunService.RenderStepped:Connect(function(dt)
 	if rightHeld then
 		UserInputService.MouseBehavior = Enum.MouseBehavior.LockCurrentPosition
 		local d = UserInputService:GetMouseDelta()
-		fcYaw -= d.X * FC_SENS
-		fcPitch = math.clamp(fcPitch - d.Y * FC_SENS, -1.5, 1.5)
+		fcYaw -= d.X * FC_SENS * fcSensMul
+		fcPitch = math.clamp(fcPitch - d.Y * FC_SENS * fcSensMul, -1.5, 1.5)
 	end
 
 	local orientation = CFrame.fromOrientation(fcPitch, fcYaw, 0)
@@ -1181,20 +1234,41 @@ do
 	})
 
 	local tapStart = nil
+	local downTouches = {}
+	local lastTapTp = 0
+	local function touchCount()
+		local n = 0
+		for inp in pairs(downTouches) do
+			if inp.UserInputState == Enum.UserInputState.End then
+				downTouches[inp] = nil
+			else
+				n += 1
+			end
+		end
+		return n
+	end
 	UserInputService.InputBegan:Connect(function(input, gp)
+		if input.UserInputType == Enum.UserInputType.Touch then
+			downTouches[input] = true
+			if touchCount() > 1 then tapStart = nil end -- 2+ dedos não é um toque simples
+		end
 		if not clickTpEnabled or gp then return end
 		if input.UserInputType == Enum.UserInputType.MouseButton1
 			or input.UserInputType == Enum.UserInputType.Touch then
+			if touchCount() > 1 then return end
 			tapStart = { input = input, pos = input.Position, time = os.clock() }
 		end
 	end)
 	UserInputService.InputEnded:Connect(function(input)
+		downTouches[input] = nil
 		if not tapStart or tapStart.input ~= input then return end
 		local moved = (input.Position - tapStart.pos).Magnitude
 		local dur = os.clock() - tapStart.time
 		local pos = tapStart.pos
 		tapStart = nil
 		if not clickTpEnabled or moved > 12 or dur > 0.35 then return end
+		if os.clock() - lastTapTp < 0.6 then return end
+		lastTapTp = os.clock()
 
 		local cam = workspace.CurrentCamera
 		local ray = cam:ScreenPointToRay(pos.X, pos.Y)
@@ -1247,6 +1321,16 @@ bubble.ZIndex = 5
 bubble.BackgroundTransparency = 1
 bubble.Parent = bubbleGui
 
+local bubbleScale = 1
+-- contêiner interno com UIScale (permite mudar o tamanho da bolinha)
+local bubbleInner = Instance.new("Frame")
+bubbleInner.Name = "Inner"
+bubbleInner.Size = UDim2.fromOffset(BUBBLE, BUBBLE)
+bubbleInner.BackgroundTransparency = 1
+bubbleInner.Parent = bubble
+local bubbleScaleObj = Instance.new("UIScale")
+bubbleScaleObj.Parent = bubbleInner
+
 -- Posição da bolinha controlada à mão (sem depender de AbsolutePosition)
 local bubblePos = Vector2.new(0, 0)
 
@@ -1260,8 +1344,9 @@ end
 
 local function setBubblePos(x, y)
 	local sz = guiSize()
-	x = math.clamp(x, 0, math.max(sz.X - BUBBLE, 0))
-	y = math.clamp(y, 0, math.max(sz.Y - BUBBLE, 0))
+	local bs = BUBBLE * bubbleScale
+	x = math.clamp(x, 0, math.max(sz.X - bs, 0))
+	y = math.clamp(y, 0, math.max(sz.Y - bs, 0))
 	bubblePos = Vector2.new(x, y)
 	bubble.Position = UDim2.fromOffset(x, y)
 end
@@ -1290,7 +1375,7 @@ for i = 0, DASHES - 1 do
 	d.BackgroundColor3 = THEME.sub
 	d.BackgroundTransparency = 0.1
 	d.BorderSizePixel = 0
-	d.Parent = bubble
+	d.Parent = bubbleInner
 end
 
 -- Bolinha principal
@@ -1301,7 +1386,7 @@ circle.Position = UDim2.fromOffset(CENTER, CENTER)
 circle.BackgroundColor3 = THEME.accent
 circle.Text = ""
 circle.AutoButtonColor = false
-circle.Parent = bubble
+circle.Parent = bubbleInner
 corner(circle, 25)
 stroke(circle, Color3.new(1, 1, 1), 1.5).Transparency = 0.6
 
@@ -1328,7 +1413,7 @@ local moon = Instance.new("Frame")
 moon.Size = UDim2.fromOffset(14, 14)
 moon.BackgroundColor3 = THEME.accent
 moon.BorderSizePixel = 0
-moon.Parent = bubble
+moon.Parent = bubbleInner
 corner(moon, 7)
 stroke(moon, Color3.new(1, 1, 1), 1).Transparency = 0.5
 
@@ -1345,7 +1430,7 @@ end)
 local hubOpen = true
 local busy = false
 local hubX, hubY, hubW, hubH = 0, 0, 270, 350
-local STRIPS = 44
+local STRIPS = 26
 local KMIN = 0.03
 
 local function lerp(a, b, t)
@@ -1354,6 +1439,42 @@ end
 
 local function smooth(x)
 	return x * x * x * (x * (6 * x - 15) + 10) -- smootherstep (bem suave)
+end
+
+local genieProto = nil
+
+-- Cópia "leve" da Gui: os cartões que estão fora da área visível viram caixas vazias,
+-- assim o efeito não precisa clonar a Gui inteira dezenas de vezes (isso travava a tela).
+local function buildGenieProto()
+	local fTop = frame.AbsolutePosition.Y
+	local fBot = fTop + frame.AbsoluteSize.Y
+	local marked = {}
+	for _, d in ipairs(scroll:GetChildren()) do
+		if d:IsA("GuiObject") then
+			local top = d.AbsolutePosition.Y
+			if top + d.AbsoluteSize.Y < fTop or top > fBot then
+				d:SetAttribute("GenieDrop", true)
+				marked[#marked + 1] = d
+			end
+		end
+	end
+	local p = frame:Clone()
+	for _, d in ipairs(marked) do
+		d:SetAttribute("GenieDrop", nil)
+	end
+	for _, d in ipairs(p:GetDescendants()) do
+		if d:GetAttribute("GenieDrop") then
+			d:ClearAllChildren()
+			d.BackgroundTransparency = 1
+			if d:IsA("TextLabel") or d:IsA("TextButton") or d:IsA("TextBox") then
+				d.Text = ""
+			end
+			d:SetAttribute("GenieDrop", nil)
+		end
+	end
+	p.Visible = true
+	p.AnchorPoint = Vector2.zero
+	return p
 end
 
 local function runGenie(closing)
@@ -1366,6 +1487,13 @@ local function runGenie(closing)
 		hubX = frame.Position.X.Scale * gs.X + frame.Position.X.Offset
 		hubY = frame.Position.Y.Scale * gs.Y + frame.Position.Y.Offset
 		hubW, hubH = frame.AbsoluteSize.X, frame.AbsoluteSize.Y
+		genieProto = buildGenieProto()
+	end
+	if not genieProto then
+		frame.Visible = true
+		hubOpen = true
+		busy = false
+		return
 	end
 
 	local sH = hubH / STRIPS
@@ -1385,9 +1513,7 @@ local function runGenie(closing)
 		local sc = Instance.new("UIScale")
 		sc.Parent = holder
 
-		local c = frame:Clone()
-		c.Visible = true
-		c.AnchorPoint = Vector2.zero
+		local c = genieProto:Clone()
 		c.Position = UDim2.fromOffset(0, -(i - 1) * sH)
 		c.Size = UDim2.fromOffset(hubW, hubH)
 		c.Parent = holder
@@ -1396,8 +1522,8 @@ local function runGenie(closing)
 	end
 
 	local function update(p)
-		local bCx = bubblePos.X + CENTER
-		local bCy = bubblePos.Y + CENTER
+		local bCx = bubblePos.X + CENTER * bubbleScale
+		local bCy = bubblePos.Y + CENTER * bubbleScale
 		local hubCx = hubX + hubW / 2
 		local hubBottom = hubY + hubH
 
@@ -1445,6 +1571,7 @@ local function runGenie(closing)
 		frame.Visible = true
 	end
 	hubOpen = not closing
+	if not closing then genieProto = nil end
 	busy = false
 end
 
@@ -1696,6 +1823,54 @@ do
 		end
 	end)
 
+	-- Tamanho da Gui (mantém o centro no lugar)
+	local guiSizeOn, guiSizeVal = false, 100
+	local function setGuiScale(s)
+		local cx = frame.AbsolutePosition.X + 135 * guiScale
+		local cy = frame.AbsolutePosition.Y + 175 * guiScale
+		guiScale = s
+		guiScaleObj.Scale = s
+		frame.Size = UDim2.fromOffset(270 * s, 350 * s)
+		frame.Position = UDim2.fromOffset(math.max(cx - 135 * s, 0), math.max(cy - 175 * s, 0))
+	end
+	createFeature("Tamanho da Gui", {
+		min = 60,
+		max = 140,
+		initial = guiSizeVal,
+		onToggle = function(on)
+			guiSizeOn = on
+			setGuiScale(on and guiSizeVal / 100 or 1)
+		end,
+		onChange = function(v)
+			guiSizeVal = v
+			if guiSizeOn then setGuiScale(v / 100) end
+		end,
+	})
+
+	-- Tamanho da bolinha (mantém o centro no lugar)
+	local bubSizeOn, bubSizeVal = false, 100
+	local function setBubbleScale(s)
+		local cx = bubblePos.X + BUBBLE * bubbleScale / 2
+		local cy = bubblePos.Y + BUBBLE * bubbleScale / 2
+		bubbleScale = s
+		bubbleScaleObj.Scale = s
+		bubble.Size = UDim2.fromOffset(BUBBLE * s, BUBBLE * s)
+		setBubblePos(cx - BUBBLE * s / 2, cy - BUBBLE * s / 2)
+	end
+	createFeature("Tamanho da Bolinha", {
+		min = 50,
+		max = 200,
+		initial = bubSizeVal,
+		onToggle = function(on)
+			bubSizeOn = on
+			setBubbleScale(on and bubSizeVal / 100 or 1)
+		end,
+		onChange = function(v)
+			bubSizeVal = v
+			if bubSizeOn then setBubbleScale(v / 100) end
+		end,
+	})
+
 	-- o hint fica sempre por último na lista
 	hint.LayoutOrder = nextOrder()
 
@@ -1722,13 +1897,16 @@ end)
 
 -- Arrastar a bolinha (toque curto = abre/fecha o Hub)
 local bubbleDrag = false
+local bubbleInput = nil
 local bubbleStartInput, bubbleStartPos
 local bubbleMoved = 0
 
 circle.InputBegan:Connect(function(input)
+	if bubbleDrag then return end -- um dedo por vez
 	if input.UserInputType == Enum.UserInputType.MouseButton1
 		or input.UserInputType == Enum.UserInputType.Touch then
 		bubbleDrag = true
+		bubbleInput = input
 		bubbleStartInput = input.Position
 		bubbleStartPos = bubblePos
 		bubbleMoved = 0
@@ -1739,29 +1917,35 @@ end)
 -- Hub arrastável + controle dos sliders
 ------------------------------------------------------------------
 local dragging = false
+local dragInput = nil
 local dragStart, startPos
 
 titleBar.InputBegan:Connect(function(input)
+	if dragging then return end
 	if input.UserInputType == Enum.UserInputType.MouseButton1
 		or input.UserInputType == Enum.UserInputType.Touch then
 		dragging = true
+		dragInput = input
 		dragStart = input.Position
 		startPos = frame.Position
 	end
 end)
 
+-- Cada controle só reage ao PRÓPRIO dedo (os outros dedos não movem mais a bolinha/Gui/slider)
 UserInputService.InputChanged:Connect(function(input)
-	if input.UserInputType ~= Enum.UserInputType.MouseMovement
-		and input.UserInputType ~= Enum.UserInputType.Touch then
+	local t = input.UserInputType
+	if t ~= Enum.UserInputType.MouseMovement and t ~= Enum.UserInputType.Touch then
 		return
 	end
-	if activeSlider then
+	if activeSlider and inputMatches(activeSliderInput, input) then
 		activeSlider(input.Position.X)
-	elseif bubbleDrag then
+	end
+	if bubbleDrag and inputMatches(bubbleInput, input) then
 		local delta = input.Position - bubbleStartInput
 		bubbleMoved = math.max(bubbleMoved, delta.Magnitude)
 		setBubblePos(bubbleStartPos.X + delta.X, bubbleStartPos.Y + delta.Y)
-	elseif dragging then
+	end
+	if dragging and inputMatches(dragInput, input) then
 		local delta = input.Position - dragStart
 		frame.Position = UDim2.new(
 			startPos.X.Scale, startPos.X.Offset + delta.X,
@@ -1771,16 +1955,24 @@ UserInputService.InputChanged:Connect(function(input)
 end)
 
 UserInputService.InputEnded:Connect(function(input)
-	if input.UserInputType == Enum.UserInputType.MouseButton1
-		or input.UserInputType == Enum.UserInputType.Touch then
+	local t = input.UserInputType
+	if t ~= Enum.UserInputType.MouseButton1 and t ~= Enum.UserInputType.Touch then
+		return
+	end
+	if activeSlider and sameInput(activeSliderInput, input) then
 		activeSlider = nil
-		dragging = false
+		activeSliderInput = nil
 		scroll.ScrollingEnabled = true
-		if bubbleDrag then
-			bubbleDrag = false
-			if bubbleMoved < 8 then
-				task.spawn(runGenie, hubOpen)
-			end
+	end
+	if dragging and sameInput(dragInput, input) then
+		dragging = false
+		dragInput = nil
+	end
+	if bubbleDrag and sameInput(bubbleInput, input) then
+		bubbleDrag = false
+		bubbleInput = nil
+		if bubbleMoved < 8 then
+			task.spawn(runGenie, hubOpen)
 		end
 	end
 end)
