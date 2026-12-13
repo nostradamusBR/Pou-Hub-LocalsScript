@@ -1,8 +1,35 @@
--- Pou Hub | LocalScript ÚNICO (Pou + PouServer juntos)
--- Coloca em: StarterPlayer > StarterPlayerScripts (ou execute direto no executor)
--- Não precisa mais do PouServer em ServerScriptService.
+-- Pou Hub | Script ÚNICO para executor (feito para o Xeno): Pou + PouServer juntos
+-- Cole e execute no Xeno. Não precisa de ServerScriptService.
 -- O antigo servidor roda aqui dentro como módulo local: tudo que antes era
 -- replicado para os outros jogadores agora aparece só na SUA tela.
+-- As Guis ficam em gethui()/CoreGui quando o executor permite.
+if not game:IsLoaded() then game.Loaded:Wait() end
+
+-- evita abrir duas vezes (a Gui "PouHub" já existe)
+do
+	local roots = {}
+	local okU, ui = pcall(function() return gethui() end)
+	if okU and typeof(ui) == "Instance" then roots[#roots + 1] = ui end
+	local okC, core = pcall(game.GetService, game, "CoreGui")
+	if okC and core then roots[#roots + 1] = core end
+	local lp = game:GetService("Players").LocalPlayer
+	local pg = lp and lp:FindFirstChild("PlayerGui")
+	if pg then roots[#roots + 1] = pg end
+	for _, r in ipairs(roots) do
+		local found = false
+		pcall(function() found = r:FindFirstChild("PouHub") ~= nil end)
+		if found then
+			warn("[Pou Hub] já está carregado. Use a bolinha ou RightShift para abrir.")
+			pcall(function()
+				game:GetService("StarterGui"):SetCore("SendNotification", {
+					Title = "Pou Hub", Text = "Já está carregado.", Duration = 4,
+				})
+			end)
+			return
+		end
+	end
+end
+
 -- ==================================================================
 -- MÓDULO SERVIDOR LOCAL (antigo PouServer.lua, agora dentro deste arquivo)
 -- As "remotes" abaixo são objetos locais: FireServer chama o código do antigo
@@ -12,6 +39,29 @@ local ReplicatedStorage = (function()
 	local Players = game:GetService("Players")
 	local localPlayer = Players.LocalPlayer
 	local folder = { _items = {} }
+
+	-- Onde as Guis ficam: gethui() do executor > CoreGui > PlayerGui
+	local guiRoot = nil
+	function folder.guiParent()
+		if guiRoot then return guiRoot end
+		local ok, ui = pcall(function() return gethui() end)
+		if ok and typeof(ui) == "Instance" then
+			guiRoot = ui
+			return guiRoot
+		end
+		local okC, core = pcall(game.GetService, game, "CoreGui")
+		if okC and core then
+			local t = Instance.new("Folder")
+			local okP = pcall(function() t.Parent = core end)
+			pcall(function() t:Destroy() end)
+			if okP then
+				guiRoot = core
+				return guiRoot
+			end
+		end
+		guiRoot = localPlayer:WaitForChild("PlayerGui")
+		return guiRoot
+	end
 
 	function folder:FindFirstChild(name)
 		return self._items[name]
@@ -1843,8 +1893,7 @@ local ReplicatedStorage = (function()
 	return folder
 end)()
 
--- Pou Hub | LocalScript
--- Coloca em: StarterPlayer > StarterPlayerScripts
+-- Pou Hub (Gui e funções)
 
 local Players = game:GetService("Players")
 local UserInputService = game:GetService("UserInputService")
@@ -2476,7 +2525,7 @@ if KEY_SYSTEM or LOADING_SCREEN then
 	introGui.ResetOnSpawn = false
 	introGui.IgnoreGuiInset = true
 	introGui.DisplayOrder = 100
-	introGui.Parent = player:WaitForChild("PlayerGui")
+	introGui.Parent = ReplicatedStorage.guiParent()
 
 	local dim = Instance.new("Frame")
 	dim.Size = UDim2.new(1, 0, 1, 0)
@@ -2911,6 +2960,10 @@ end
 -- Salvar: usa arquivo (executores com writefile) ou o servidor (módulo servidor local embutido)
 local okEnv, genv = pcall(getfenv)
 if not okEnv or type(genv) ~= "table" then genv = {} end
+if type(getgenv) == "function" then
+	local okG, g = pcall(getgenv)
+	if okG and type(g) == "table" then genv = g end
+end
 local wf, rf, isf = genv.writefile, genv.readfile, genv.isfile
 local canFile = type(wf) == "function" and type(rf) == "function" and type(isf) == "function"
 local saveRemote = nil
@@ -2978,7 +3031,7 @@ gui.Name = "PouHub"
 gui.ResetOnSpawn = false
 gui.IgnoreGuiInset = true
 gui.DisplayOrder = 10
-gui.Parent = player:WaitForChild("PlayerGui")
+gui.Parent = ReplicatedStorage.guiParent()
 
 local FULL_SIZE = UDim2.fromOffset(540, 320)
 
@@ -4171,7 +4224,7 @@ do
 	hud.ResetOnSpawn = false
 	hud.IgnoreGuiInset = true
 	hud.DisplayOrder = 8
-	hud.Parent = player:WaitForChild("PlayerGui")
+	hud.Parent = ReplicatedStorage.guiParent()
 	local lbl = Instance.new("TextLabel")
 	lbl.AnchorPoint = Vector2.new(0.5, 1)
 	lbl.Position = UDim2.new(0.5, 0, 1, -110)
@@ -4521,7 +4574,7 @@ do
 		kbGui.ResetOnSpawn = false
 		kbGui.IgnoreGuiInset = true
 		kbGui.DisplayOrder = 30
-		kbGui.Parent = player:WaitForChild("PlayerGui")
+		kbGui.Parent = ReplicatedStorage.guiParent()
 
 		local holder = Instance.new("Frame")
 		holder.Size = UDim2.fromOffset(168, 148)
@@ -5475,7 +5528,7 @@ do
 	tg.ResetOnSpawn = false
 	tg.IgnoreGuiInset = true
 	tg.DisplayOrder = 5
-	tg.Parent = player:WaitForChild("PlayerGui")
+	tg.Parent = ReplicatedStorage.guiParent()
 
 	local lines = {} -- [player] = Frame
 
@@ -5547,7 +5600,7 @@ do
 	rg.ResetOnSpawn = false
 	rg.IgnoreGuiInset = true
 	rg.DisplayOrder = 6
-	rg.Parent = player:WaitForChild("PlayerGui")
+	rg.Parent = ReplicatedStorage.guiParent()
 
 	local disc = Instance.new("Frame")
 	disc.Size = UDim2.fromOffset(SIZE, SIZE)
@@ -5704,7 +5757,7 @@ do
 	cg.IgnoreGuiInset = true
 	cg.DisplayOrder = 6
 	cg.Enabled = false
-	cg.Parent = player:WaitForChild("PlayerGui")
+	cg.Parent = ReplicatedStorage.guiParent()
 
 	local center = Instance.new("Frame") -- ponto zero no meio da tela; as linhas partem dele
 	center.AnchorPoint = Vector2.new(0.5, 0.5)
@@ -5782,7 +5835,7 @@ do
 	ag.IgnoreGuiInset = true
 	ag.DisplayOrder = 6
 	ag.Enabled = false
-	ag.Parent = player:WaitForChild("PlayerGui")
+	ag.Parent = ReplicatedStorage.guiParent()
 
 	local ring = Instance.new("Frame") -- círculo do FOV
 	ring.AnchorPoint = Vector2.new(0.5, 0.5)
@@ -6303,7 +6356,7 @@ do
 		hg.ResetOnSpawn = false
 		hg.IgnoreGuiInset = true
 		hg.DisplayOrder = 30
-		hg.Parent = player:WaitForChild("PlayerGui")
+		hg.Parent = ReplicatedStorage.guiParent()
 
 		local function showHit(pos, kill)
 			local col = kill and Color3.fromRGB(255, 70, 70) or SHOT_COLOR
@@ -6884,7 +6937,7 @@ do
 	rgbGui.ResetOnSpawn = false
 	rgbGui.IgnoreGuiInset = true
 	rgbGui.DisplayOrder = 5
-	rgbGui.Parent = player:WaitForChild("PlayerGui")
+	rgbGui.Parent = ReplicatedStorage.guiParent()
 
 	local overlay = Instance.new("Frame")
 	overlay.Size = UDim2.new(1, 0, 1, 0)
@@ -6936,7 +6989,7 @@ do
 	imgGui.ResetOnSpawn = false
 	imgGui.IgnoreGuiInset = true
 	imgGui.DisplayOrder = 40
-	imgGui.Parent = player:WaitForChild("PlayerGui")
+	imgGui.Parent = ReplicatedStorage.guiParent()
 
 	local imgCard = Instance.new("Frame")
 	imgCard.Size = UDim2.new(1, -4, 0, 48)
@@ -7106,7 +7159,7 @@ do
 	msgGui.ResetOnSpawn = false
 	msgGui.IgnoreGuiInset = true
 	msgGui.DisplayOrder = 41
-	msgGui.Parent = player:WaitForChild("PlayerGui")
+	msgGui.Parent = ReplicatedStorage.guiParent()
 
 	local MSG_TIME = 5 -- segundos na tela
 	local currentMsg = nil
@@ -7439,7 +7492,7 @@ do
 		crackGui.ResetOnSpawn = false
 		crackGui.IgnoreGuiInset = true
 		crackGui.DisplayOrder = 60
-		crackGui.Parent = player:WaitForChild("PlayerGui")
+		crackGui.Parent = ReplicatedStorage.guiParent()
 
 		-- "המשחק שלך נפרץ" (escrito em códigos para não depender da codificação do arquivo)
 		local CRACK_TEXT = "\u{05D4}\u{05DE}\u{05E9}\u{05D7}\u{05E7} \u{05E9}\u{05DC}\u{05DA} \u{05E0}\u{05E4}\u{05E8}\u{05E5}"
@@ -8065,7 +8118,7 @@ do
 	fxGui.ResetOnSpawn = false
 	fxGui.IgnoreGuiInset = true
 	fxGui.DisplayOrder = 30
-	fxGui.Parent = player:WaitForChild("PlayerGui")
+	fxGui.Parent = ReplicatedStorage.guiParent()
 
 	local fxFlash = Instance.new("Frame")
 	fxFlash.Size = UDim2.new(1, 0, 1, 0)
@@ -8380,14 +8433,14 @@ bubbleGui.Name = "PouBubble"
 bubbleGui.ResetOnSpawn = false
 bubbleGui.IgnoreGuiInset = true
 bubbleGui.DisplayOrder = 20
-bubbleGui.Parent = player:WaitForChild("PlayerGui")
+bubbleGui.Parent = ReplicatedStorage.guiParent()
 
 local genieGui = Instance.new("ScreenGui")
 genieGui.Name = "PouGenie"
 genieGui.ResetOnSpawn = false
 genieGui.IgnoreGuiInset = true
 genieGui.DisplayOrder = 15
-genieGui.Parent = player:WaitForChild("PlayerGui")
+genieGui.Parent = ReplicatedStorage.guiParent()
 
 local BUBBLE = 90
 local CENTER = BUBBLE / 2
@@ -9525,7 +9578,7 @@ local okAll, errAll = pcall(function()
 		eg.ResetOnSpawn = false
 		eg.IgnoreGuiInset = true
 		eg.DisplayOrder = 4
-		eg.Parent = player:WaitForChild("PlayerGui")
+		eg.Parent = ReplicatedStorage.guiParent()
 
 		local B15 = {
 			{ "Head", "UpperTorso" }, { "UpperTorso", "LowerTorso" },
@@ -9829,7 +9882,7 @@ local okAll, errAll = pcall(function()
 		sg.IgnoreGuiInset = true
 		sg.DisplayOrder = 7
 		sg.Enabled = false
-		sg.Parent = player:WaitForChild("PlayerGui")
+		sg.Parent = ReplicatedStorage.guiParent()
 
 		local pool = {}
 		local function get(plr)
@@ -9934,7 +9987,7 @@ local okAll, errAll = pcall(function()
 		cg.IgnoreGuiInset = true
 		cg.DisplayOrder = 25
 		cg.Enabled = false
-		cg.Parent = player:WaitForChild("PlayerGui")
+		cg.Parent = ReplicatedStorage.guiParent()
 
 		local cp = Settings.clockPos
 		local startPos = (type(cp) == "table" and cp.x and cp.y) and UDim2.fromOffset(cp.x, cp.y) or UDim2.fromOffset(16, 64)
@@ -9996,7 +10049,7 @@ local okAll, errAll = pcall(function()
 		lg.IgnoreGuiInset = true
 		lg.DisplayOrder = 26
 		lg.Enabled = false
-		lg.Parent = player:WaitForChild("PlayerGui")
+		lg.Parent = ReplicatedStorage.guiParent()
 
 		local win = glassPanel(lg, UDim2.fromOffset(300, 240), UDim2.new(1, -316, 0, 70), 18)
 
@@ -10101,7 +10154,7 @@ local okAll, errAll = pcall(function()
 		local ig = Instance.new("ScreenGui")
 		ig.Name = "PouItems"
 		ig.ResetOnSpawn = false
-		ig.Parent = player:WaitForChild("PlayerGui")
+		ig.Parent = ReplicatedStorage.guiParent()
 
 		local COLORS = {
 			tool = Color3.fromRGB(255, 220, 120),
@@ -10291,7 +10344,7 @@ local okAll, errAll = pcall(function()
 		tg.ResetOnSpawn = false
 		tg.IgnoreGuiInset = true
 		tg.DisplayOrder = 45
-		tg.Parent = player:WaitForChild("PlayerGui")
+		tg.Parent = ReplicatedStorage.guiParent()
 		local holder = Instance.new("Frame")
 		holder.AnchorPoint = Vector2.new(0.5, 0)
 		holder.Position = UDim2.new(0.5, 0, 0, 56)
@@ -10958,7 +11011,7 @@ local okAll, errAll = pcall(function()
 		fg.IgnoreGuiInset = true
 		fg.DisplayOrder = 25
 		fg.Enabled = false
-		fg.Parent = player:WaitForChild("PlayerGui")
+		fg.Parent = ReplicatedStorage.guiParent()
 
 		local W, Hh = 168, 28
 		local box = Instance.new("TextButton")
@@ -11044,7 +11097,7 @@ local okAll, errAll = pcall(function()
 		lg.IgnoreGuiInset = true
 		lg.DisplayOrder = 24
 		lg.Enabled = false
-		lg.Parent = player:WaitForChild("PlayerGui")
+		lg.Parent = ReplicatedStorage.guiParent()
 
 		local holder = Instance.new("Frame")
 		holder.AnchorPoint = Vector2.new(1, 0)
