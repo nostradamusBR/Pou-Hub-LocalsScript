@@ -1,3 +1,1848 @@
+-- Pou Hub | LocalScript ÚNICO (Pou + PouServer juntos)
+-- Coloca em: StarterPlayer > StarterPlayerScripts (ou execute direto no executor)
+-- Não precisa mais do PouServer em ServerScriptService.
+-- O antigo servidor roda aqui dentro como módulo local: tudo que antes era
+-- replicado para os outros jogadores agora aparece só na SUA tela.
+-- ==================================================================
+-- MÓDULO SERVIDOR LOCAL (antigo PouServer.lua, agora dentro deste arquivo)
+-- As "remotes" abaixo são objetos locais: FireServer chama o código do antigo
+-- servidor aqui mesmo, e FireClient/FireAllClients voltam só para você.
+-- ==================================================================
+local ReplicatedStorage = (function()
+	local Players = game:GetService("Players")
+	local localPlayer = Players.LocalPlayer
+	local folder = { _items = {} }
+
+	function folder:FindFirstChild(name)
+		return self._items[name]
+	end
+
+	function folder:WaitForChild(name, timeout)
+		local t0 = os.clock()
+		while not self._items[name] do
+			if timeout and os.clock() - t0 >= timeout then return nil end
+			task.wait(0.05)
+		end
+		return self._items[name]
+	end
+
+	local function PouNew(class)
+		local data = { ClassName = class, Name = class }
+		local clientEv = Instance.new("BindableEvent")
+		local serverEv = Instance.new("BindableEvent")
+		data.OnClientEvent = clientEv.Event
+		data.OnServerEvent = serverEv.Event
+
+		local remote = {}
+		local methods = {}
+
+		function methods.FireServer(_, ...)
+			serverEv:Fire(localPlayer, ...)
+		end
+		function methods.FireClient(_, plr, ...)
+			if plr == localPlayer then clientEv:Fire(...) end
+		end
+		function methods.FireAllClients(_, ...)
+			clientEv:Fire(...)
+		end
+		function methods.InvokeServer(_, ...)
+			local fn = data.OnServerInvoke
+			if fn then return fn(localPlayer, ...) end
+			return nil
+		end
+		function methods.IsA(_, cls)
+			return cls == class or cls == "Instance"
+		end
+		function methods.Destroy()
+			if folder._items[data.Name] == remote then folder._items[data.Name] = nil end
+			clientEv:Destroy()
+			serverEv:Destroy()
+		end
+
+		setmetatable(remote, {
+			__index = function(_, k)
+				local m = methods[k]
+				if m ~= nil then return m end
+				return data[k]
+			end,
+			__newindex = function(_, k, v)
+				if k == "Name" then
+					data.Name = v
+					folder._items[v] = remote
+				else
+					data[k] = v
+				end
+			end,
+		})
+		return remote
+	end
+
+	local okSrv, errSrv = pcall(function()
+
+
+		local Players = game:GetService("Players")
+		local ReplicatedStorage = folder
+
+		local remote = PouNew("RemoteEvent")
+		remote.Name = "PouInvisible"
+		remote.Parent = ReplicatedStorage
+
+		local originals = {} -- [player] = { [instância] = transparência original }
+		local invisible = {} -- [player] = true/false
+
+		local function isInvisPart(d)
+			return (d:IsA("BasePart") and d.Name ~= "HumanoidRootPart") or d:IsA("Decal")
+		end
+
+		local function setInvisible(plr, on)
+			local char = plr.Character
+			if not char then return end
+
+			if on then
+				originals[plr] = {}
+				for _, d in ipairs(char:GetDescendants()) do
+					if isInvisPart(d) then
+						originals[plr][d] = d.Transparency
+						d.Transparency = 1
+					end
+				end
+				local hum = char:FindFirstChildOfClass("Humanoid")
+				if hum then
+					hum.DisplayDistanceType = Enum.HumanoidDisplayDistanceType.None
+				end
+			else
+				for d, original in pairs(originals[plr] or {}) do
+					if d and d.Parent then
+						d.Transparency = original
+					end
+				end
+				originals[plr] = nil
+				local hum = char:FindFirstChildOfClass("Humanoid")
+				if hum then
+					hum.DisplayDistanceType = Enum.HumanoidDisplayDistanceType.Viewer
+				end
+			end
+			invisible[plr] = on
+		end
+
+		remote.OnServerEvent:Connect(function(plr, on)
+			if typeof(on) ~= "boolean" then return end
+			setInvisible(plr, on)
+		end)
+
+		Players.PlayerRemoving:Connect(function(plr)
+			originals[plr] = nil
+			invisible[plr] = nil
+		end)
+
+		------------------------------------------------------------------
+		-- Invencível
+		------------------------------------------------------------------
+		local godRemote = PouNew("RemoteEvent")
+		godRemote.Name = "PouGod"
+		godRemote.Parent = ReplicatedStorage
+
+		local godConnections = {}
+
+		local function setGod(plr, on)
+			local char = plr.Character
+			if not char then return end
+			local hum = char:FindFirstChildOfClass("Humanoid")
+			if not hum then return end
+
+			if godConnections[plr] then
+				godConnections[plr]:Disconnect()
+				godConnections[plr] = nil
+			end
+			local ff = char:FindFirstChild("PouForceField")
+			if ff then ff:Destroy() end
+
+			if on then
+				local field = Instance.new("ForceField")
+				field.Name = "PouForceField"
+				field.Visible = false
+				field.Parent = char
+
+				hum.Health = hum.MaxHealth
+				godConnections[plr] = hum.HealthChanged:Connect(function()
+					if hum.Health < hum.MaxHealth and hum.Health > 0 then
+						hum.Health = hum.MaxHealth
+					end
+				end)
+			end
+		end
+
+		godRemote.OnServerEvent:Connect(function(plr, on)
+			if typeof(on) ~= "boolean" then return end
+			setGod(plr, on)
+		end)
+
+		Players.PlayerRemoving:Connect(function(plr)
+			if godConnections[plr] then
+				godConnections[plr]:Disconnect()
+				godConnections[plr] = nil
+			end
+		end)
+
+		------------------------------------------------------------------
+		-- Salvar configurações (arquivo local do executor; sem arquivo, fica na memória)
+		------------------------------------------------------------------
+		local saveRemote = PouNew("RemoteFunction")
+		saveRemote.Name = "PouSave"
+		saveRemote.Parent = ReplicatedStorage
+
+		local MAX_SIZE = 40000 -- tamanho máximo do texto salvo
+		local canFile = type(writefile) == "function" and type(readfile) == "function" and type(isfile) == "function"
+		local memoryStore = {}
+
+		local function saveFileName(plr)
+			return "PouHubServer_" .. tostring(plr.UserId) .. ".json"
+		end
+
+		saveRemote.OnServerInvoke = function(plr, action, data)
+			if action == "load" then
+				if canFile then
+					local ok, res = pcall(function()
+						local f = saveFileName(plr)
+						if isfile(f) then return readfile(f) end
+					end)
+					if ok and type(res) == "string" then return res end
+				end
+				return memoryStore[plr]
+			elseif action == "save" then
+				if type(data) ~= "string" or #data > MAX_SIZE then return false end
+				memoryStore[plr] = data
+				if canFile then
+					pcall(writefile, saveFileName(plr), data)
+				end
+				return true
+			end
+			return nil
+		end
+
+		------------------------------------------------------------------
+		-- Camisa no céu
+		-- Pega a camisa do jogador e cobre o céu inteiro com ela: em cima, nos lados e embaixo (todos veem)
+		------------------------------------------------------------------
+		local InsertService = game:GetService("InsertService")
+
+		local shirtRemote = PouNew("RemoteEvent")
+		shirtRemote.Name = "PouShirtSky"
+		shirtRemote.Parent = ReplicatedStorage
+
+		-- Música que toca (para todos) enquanto a Camisa no Céu estiver ligada.
+		-- Cole aqui o ID do áudio, ex: "rbxassetid://123456789". Deixe "" para ficar sem música.
+		local SKY_MUSIC_ID = "rbxassetid://136932193331774"
+		local SKY_MUSIC_VOLUME = 0.6
+
+		-- Imagem que cobre o céu (e o chão). Cole o ID do Decal/Imagem. Use 0 para usar a camisa do jogador.
+		local SKY_IMAGE_ID = 109251560
+		-- Zoom da imagem em cada lado do céu: 1 = imagem inteira, maior = imagem mais ampliada.
+		local SKY_ZOOM = 4
+		-- Troca o chão pela imagem também (true/false)
+		local SKY_FLOOR = true
+		-- Tamanho de cada repetição da imagem no chão, em studs (use um divisor de 2048: 32, 64, 128...)
+		local FLOOR_TILE = 64
+
+		local SKY_HEIGHT = 900 -- altura do painel acima do jogador
+		local SKY_SIZE = Vector3.new(420, 1, 400)
+
+		-- Fogo pequeno e vermelho espalhado pelo chão
+		local FIRE_RADIUS = 55  -- até onde o fogo cobre o chão ao redor do jogador, em studs
+		local FIRE_SPACING = 12 -- distância entre um fogo e outro (menor = mais fogo, maior = mais espaço)
+		local FIRE_SIZE = 30    -- tamanho de cada fogo (30 é o máximo do Roblox)
+		local FIRE_HEAT = 25    -- altura/força das chamas
+
+		-- valores atuais (a opção "Configuração do Fogo" muda estes em tempo real)
+		local fireSize = FIRE_SIZE
+		local fireHeat = FIRE_HEAT
+		local fireColor = Color3.fromRGB(255, 30, 30)
+		local fireColor2 = Color3.fromRGB(140, 0, 0)
+
+		-- Mapa avermelhado (leve). Mais claro = menos vermelho. Ex: 255,190,190 é mais fraco
+		local RED_TINT = Color3.fromRGB(255, 175, 175)
+
+		local skyParts = {} -- [player] = Part
+		local floorParts = {} -- [player] = Model do chão
+		local fireModels = {} -- [player] = Model dos fogos
+		local lastSky = {}
+		local pendingSky = {} -- [player] = último pedido que chegou rápido demais
+		local skyTokens = {}  -- [player] = número do pedido mais recente
+		local SKY_COOLDOWN = 1
+		local redTint = nil
+
+		-- liga o tom vermelho enquanto alguém estiver com a Camisa no Céu ligada
+		local function updateRedTint()
+			local n = 0
+			for _ in pairs(skyParts) do n += 1 end
+			if n > 0 then
+				if not redTint then
+					redTint = Instance.new("ColorCorrectionEffect")
+					redTint.Name = "PouRedTint"
+					redTint.TintColor = RED_TINT
+					redTint.Saturation = 0.1
+					redTint.Parent = game:GetService("Lighting")
+				end
+			elseif redTint then
+				redTint:Destroy()
+				redTint = nil
+			end
+		end
+
+		-- Céu de verdade: troca o Sky do Lighting pela imagem (aparece no céu mesmo com
+		-- neblina/Atmosphere, que apagavam os painéis longe). Volta ao normal quando desliga.
+		local Lighting = game:GetService("Lighting")
+		local skyTex = {} -- [player] = imagem usada no céu
+		local skyObj = nil
+		local skyBackup = nil
+
+		local function updateSkyLighting()
+			local tex = nil
+			for plr in pairs(skyParts) do
+				if skyTex[plr] then
+					tex = skyTex[plr]
+					break
+				end
+			end
+
+			if tex then
+				if not skyBackup then
+					skyBackup = { skies = {}, atmos = {} }
+					for _, c in ipairs(Lighting:GetChildren()) do
+						if c:IsA("Sky") and c ~= skyObj then
+							table.insert(skyBackup.skies, c)
+							c.Parent = nil
+						elseif c:IsA("Atmosphere") then
+							table.insert(skyBackup.atmos, { c, c.Density, c.Haze })
+							c.Density = 0
+							c.Haze = 0
+						end
+					end
+				end
+				if not skyObj then
+					skyObj = Instance.new("Sky")
+					skyObj.Name = "PouSkyShirt"
+					skyObj.StarCount = 0
+					skyObj.CelestialBodiesShown = false
+				end
+				skyObj.SkyboxBk = tex
+				skyObj.SkyboxDn = tex
+				skyObj.SkyboxFt = tex
+				skyObj.SkyboxLf = tex
+				skyObj.SkyboxRt = tex
+				skyObj.SkyboxUp = tex
+				skyObj.Parent = Lighting
+			else
+				if skyObj then skyObj.Parent = nil end
+				if skyBackup then
+					for _, s in ipairs(skyBackup.skies) do
+						s.Parent = Lighting
+					end
+					for _, a in ipairs(skyBackup.atmos) do
+						if a[1] and a[1].Parent then
+							a[1].Density = a[2]
+							a[1].Haze = a[3]
+						end
+					end
+					skyBackup = nil
+				end
+			end
+		end
+
+		local function removeSky(plr)
+			local p = skyParts[plr]
+			if p then
+				p:Destroy()
+				skyParts[plr] = nil
+			end
+			local f = floorParts[plr]
+			if f then
+				f:Destroy()
+				floorParts[plr] = nil
+			end
+			local fm = fireModels[plr]
+			if fm then
+				fm:Destroy()
+				fireModels[plr] = nil
+			end
+			skyTex[plr] = nil
+			pcall(function()
+				plr:SetAttribute("PouSkyTex", nil)
+			end)
+			updateSkyLighting()
+			updateRedTint()
+		end
+
+		local function thumb(assetId)
+			return "rbxthumb://type=Asset&id=" .. assetId .. "&w=420&h=420"
+		end
+
+		-- Se o ID for de um Decal, pega a imagem de dentro dele; se não der, usa a miniatura.
+		local imageCache = {}
+		local function resolveImage(id)
+			if imageCache[id] then return imageCache[id] end
+			local ok, tex = pcall(function()
+				local model = InsertService:LoadAsset(id)
+				local d = model:FindFirstChildWhichIsA("Decal", true) or model:FindFirstChildWhichIsA("Texture", true)
+				local t = d and d.Texture
+				model:Destroy()
+				return t
+			end)
+			local result
+			if ok and type(tex) == "string" and tex ~= "" then
+				result = tex
+			else
+				result = thumb(id)
+			end
+			imageCache[id] = result
+			return result
+		end
+
+		local function getShirtTexture(plr)
+			-- 1) camisa clássica que o personagem está usando agora (imagem plana da camisa)
+			local char = plr.Character
+			local shirt = char and char:FindFirstChildOfClass("Shirt")
+			if shirt and shirt.ShirtTemplate ~= "" then
+				return shirt.ShirtTemplate
+			end
+
+			-- 2) descrição do avatar (aplicada no personagem, ou a do perfil)
+			local desc
+			local hum = char and char:FindFirstChildOfClass("Humanoid")
+			if hum then
+				local ok, d = pcall(function()
+					return hum:GetAppliedDescription()
+				end)
+				if ok then desc = d end
+			end
+			if not desc then
+				local ok, d = pcall(function()
+					return Players:GetHumanoidDescriptionFromUserId(plr.UserId)
+				end)
+				if ok then desc = d end
+			end
+			if not desc then
+				warn("[PouServer] Não consegui ler o avatar de " .. plr.Name)
+				return nil
+			end
+
+			local shirtId = desc.Shirt
+			if shirtId and shirtId ~= 0 then
+				-- tenta pegar a imagem plana da camisa
+				local ok, tex = pcall(function()
+					local model = InsertService:LoadAsset(shirtId)
+					local s = model:FindFirstChildWhichIsA("Shirt", true)
+					local t = s and s.ShirtTemplate
+					model:Destroy()
+					return t
+				end)
+				if ok and type(tex) == "string" and tex ~= "" then
+					return tex
+				end
+				-- se não deu, usa a miniatura da camisa
+				return thumb(shirtId)
+			end
+
+			-- 3) camiseta gráfica (T-Shirt), se não tiver camisa
+			local tShirtId = desc.GraphicTShirt
+			if tShirtId and tShirtId ~= 0 then
+				return thumb(tShirtId)
+			end
+
+			warn("[PouServer] " .. plr.Name .. " não está usando camisa nem camiseta no avatar.")
+			return nil
+		end
+
+		local function setSky(plr, on)
+			-- cada pedido ganha um número; se chegar um mais novo enquanto este carrega, este desiste
+			local token = (skyTokens[plr] or 0) + 1
+			skyTokens[plr] = token
+
+			removeSky(plr)
+			if not on then return end
+
+			local tex = (SKY_IMAGE_ID ~= 0) and resolveImage(SKY_IMAGE_ID) or getShirtTexture(plr)
+			if not tex then return end
+			if not plr.Parent then return end
+			if skyTokens[plr] ~= token then return end
+
+			local root = plr.Character and plr.Character:FindFirstChild("HumanoidRootPart")
+			local base = root and root.Position or Vector3.zero
+
+			local model = Instance.new("Model")
+			model.Name = "PouShirtSky_" .. plr.UserId
+			pcall(function()
+				model.ModelStreamingMode = Enum.ModelStreamingMode.Persistent
+			end)
+
+			local HALF = 1000
+			local OFFSET = Vector3.new(0, 200, 0)
+			local center = base + OFFSET
+
+			-- direção, tamanho e as DUAS faces do painel (a camisa aparece dos dois lados,
+			-- então não importa de que lado você olha: cima, baixo, frente, trás e laterais)
+			local panels = {
+				{ Vector3.new(0, 1, 0),  Vector3.new(2000, 1, 2000), { Enum.NormalId.Top, Enum.NormalId.Bottom } }, -- cima
+				{ Vector3.new(0, -1, 0), Vector3.new(2000, 1, 2000), { Enum.NormalId.Top, Enum.NormalId.Bottom } }, -- baixo
+				{ Vector3.new(1, 0, 0),  Vector3.new(1, 2000, 2000), { Enum.NormalId.Left, Enum.NormalId.Right } }, -- lado +X
+				{ Vector3.new(-1, 0, 0), Vector3.new(1, 2000, 2000), { Enum.NormalId.Left, Enum.NormalId.Right } }, -- lado -X
+				{ Vector3.new(0, 0, 1),  Vector3.new(2000, 2000, 1), { Enum.NormalId.Front, Enum.NormalId.Back } }, -- frente/trás +Z
+				{ Vector3.new(0, 0, -1), Vector3.new(2000, 2000, 1), { Enum.NormalId.Front, Enum.NormalId.Back } }, -- frente/trás -Z
+			}
+
+			for _, info in ipairs(panels) do
+				local part = Instance.new("Part")
+				part.Name = "Panel"
+				part.Anchored = true
+				part.CanCollide = false
+				part.CanQuery = false
+				part.CanTouch = false
+				part.CastShadow = false
+				part.Transparency = 1
+				part.Size = info[2]
+				part.CFrame = CFrame.new(center + info[1] * HALF)
+				part.Parent = model
+
+				for _, face in ipairs(info[3]) do
+					local sg = Instance.new("SurfaceGui")
+					sg.Adornee = part
+					sg.Face = face
+					sg.LightInfluence = 0
+					sg.Brightness = 1
+					sg.AlwaysOnTop = false
+					sg.MaxDistance = 100000
+					sg.SizingMode = Enum.SurfaceGuiSizingMode.FixedSize
+					sg.CanvasSize = Vector2.new(1024, 1024)
+					sg.Parent = part
+
+					local img = Instance.new("ImageLabel")
+					img.Size = UDim2.fromScale(SKY_ZOOM, SKY_ZOOM)
+					img.Position = UDim2.fromScale((1 - SKY_ZOOM) / 2, (1 - SKY_ZOOM) / 2)
+					img.BackgroundTransparency = 1
+					img.Image = tex
+					img.ScaleType = Enum.ScaleType.Stretch
+					img.Parent = sg
+				end
+			end
+
+			-- música: fica dentro do model, então some junto quando a camisa é desligada
+			if SKY_MUSIC_ID ~= "" then
+				local music = Instance.new("Sound")
+				music.Name = "PouSkyMusic"
+				music.SoundId = SKY_MUSIC_ID
+				music.Volume = SKY_MUSIC_VOLUME
+				music.Looped = true
+				music.Parent = model
+				model.Parent = workspace
+				music:Play()
+			else
+				model.Parent = workspace
+			end
+			skyParts[plr] = model
+			skyTex[plr] = tex
+			-- os clientes leem este atributo para colocar a imagem em todos os objetos do mapa
+			pcall(function()
+				plr:SetAttribute("PouSkyTex", tex)
+			end)
+			updateSkyLighting()
+
+			-- chão com a imagem (repete a cada FLOOR_TILE studs e acompanha o jogador)
+			if SKY_FLOOR then
+				local floorModel = Instance.new("Model")
+				floorModel.Name = "PouFloor_" .. plr.UserId
+				pcall(function()
+					floorModel.ModelStreamingMode = Enum.ModelStreamingMode.Persistent
+				end)
+
+				local floor = Instance.new("Part")
+				floor.Name = "Floor"
+				floor.Anchored = true
+				floor.CanCollide = false
+				floor.CanQuery = false
+				floor.CanTouch = false
+				floor.CastShadow = false
+				floor.Material = Enum.Material.SmoothPlastic
+				floor.Color = Color3.fromRGB(30, 30, 30)
+				floor.Size = Vector3.new(2048, 0.1, 2048)
+				floor.Position = Vector3.new(base.X, base.Y - 3, base.Z)
+				floor.Parent = floorModel
+
+				local texture = Instance.new("Texture")
+				texture.Face = Enum.NormalId.Top
+				texture.Texture = tex
+				texture.StudsPerTileU = FLOOR_TILE
+				texture.StudsPerTileV = FLOOR_TILE
+				texture.Parent = floor
+
+				floorModel.Parent = workspace
+				floorParts[plr] = floorModel
+
+				task.spawn(function()
+					local rp = RaycastParams.new()
+					rp.FilterType = Enum.RaycastFilterType.Exclude
+					local groundY = floor.Position.Y
+					local lastPos = nil
+					while floorParts[plr] == floorModel and floorModel.Parent do
+						local char = plr.Character
+						local r = char and char:FindFirstChild("HumanoidRootPart")
+						if r then
+							local ignore = { floorModel, model }
+							for _, p in ipairs(Players:GetPlayers()) do
+								if p.Character then
+									table.insert(ignore, p.Character)
+								end
+							end
+							rp.FilterDescendantsInstances = ignore
+							local hit = workspace:Raycast(r.Position, Vector3.new(0, -500, 0), rp)
+							if hit then
+								groundY = hit.Position.Y + 0.06
+							end
+							-- anda em passos do tamanho do tile para a imagem não "deslizar"
+							local x = math.floor(r.Position.X / FLOOR_TILE + 0.5) * FLOOR_TILE
+							local z = math.floor(r.Position.Z / FLOOR_TILE + 0.5) * FLOOR_TILE
+							local newPos = Vector3.new(x, groundY, z)
+							if newPos ~= lastPos then
+								lastPos = newPos
+								floor.Position = newPos
+							end
+						end
+						task.wait(0.25)
+					end
+				end)
+			end
+
+			-- mapa avermelhado
+			updateRedTint()
+
+			-- fogo pequeno e vermelho espalhado no chão ao redor do jogador
+			local fireModel = Instance.new("Model")
+			fireModel.Name = "PouFires_" .. plr.UserId
+			fireModel.Parent = workspace
+			fireModels[plr] = fireModel
+
+			local fires = {}
+			local rngOff = Random.new()
+			local offsets = {}
+			local steps = math.floor(FIRE_RADIUS / FIRE_SPACING)
+			for gx = -steps, steps do
+				for gz = -steps, steps do
+					local ox, oz = gx * FIRE_SPACING, gz * FIRE_SPACING
+					if math.sqrt(ox * ox + oz * oz) <= FIRE_RADIUS then
+						table.insert(offsets, Vector3.new(
+							ox + rngOff:NextNumber(-1.5, 1.5), 0, oz + rngOff:NextNumber(-1.5, 1.5)
+						))
+					end
+				end
+			end
+			for i = 1, #offsets do
+				local p = Instance.new("Part")
+				p.Name = "FireSpot"
+				p.Anchored = true
+				p.CanCollide = false
+				p.CanQuery = false
+				p.CanTouch = false
+				p.CastShadow = false
+				p.Transparency = 1
+				p.Size = Vector3.new(1, 1, 1)
+				p.Parent = fireModel
+
+				local fire = Instance.new("Fire")
+				fire.Size = fireSize
+				fire.Heat = fireHeat
+				fire.Color = fireColor
+				fire.SecondaryColor = fireColor2
+				fire.Parent = p
+
+				fires[i] = { part = p, offset = offsets[i] }
+			end
+
+			task.spawn(function()
+				local rng = Random.new()
+				local rp = RaycastParams.new()
+				rp.FilterType = Enum.RaycastFilterType.Exclude
+				local center = nil
+				while fireModels[plr] == fireModel and fireModel.Parent do
+					local r = plr.Character and plr.Character:FindFirstChild("HumanoidRootPart")
+					-- só reposiciona quando o jogador se afasta, para não pesar
+					if r and (not center or (r.Position - center).Magnitude > FIRE_SPACING * 2) then
+						center = Vector3.new(
+							math.floor(r.Position.X / FIRE_SPACING + 0.5) * FIRE_SPACING,
+							r.Position.Y,
+							math.floor(r.Position.Z / FIRE_SPACING + 0.5) * FIRE_SPACING
+						)
+						local ignore = { fireModel, model }
+						if floorParts[plr] then table.insert(ignore, floorParts[plr]) end
+						for _, p in ipairs(Players:GetPlayers()) do
+							if p.Character then table.insert(ignore, p.Character) end
+						end
+						rp.FilterDescendantsInstances = ignore
+
+						for _, spot in ipairs(fires) do
+							local origin = center + spot.offset + Vector3.new(0, 60, 0)
+							local hit = workspace:Raycast(origin, Vector3.new(0, -200, 0), rp)
+							if hit then
+								spot.part.Position = hit.Position + Vector3.new(0, 0.5, 0)
+							else
+								spot.part.Position = Vector3.new(origin.X, center.Y - 2.5, origin.Z)
+							end
+						end
+					end
+					task.wait(0.5)
+				end
+			end)
+
+			-- a caixa acompanha o jogador
+			task.spawn(function()
+				while skyParts[plr] == model and model.Parent do
+					local r = plr.Character and plr.Character:FindFirstChild("HumanoidRootPart")
+					if r then
+						local target = r.Position + OFFSET
+						if (model:GetPivot().Position - target).Magnitude > 20 then
+							model:PivotTo(CFrame.new(target))
+						end
+					end
+					task.wait(0.25)
+				end
+			end)
+
+			print("[PouServer] Camisa de " .. plr.Name .. " enviada para o céu: " .. tex)
+		end
+
+		shirtRemote.OnServerEvent:Connect(function(plr, on)
+			if typeof(on) ~= "boolean" then return end
+			-- limite contra spam: se o pedido chegar rápido demais, não é perdido;
+			-- o último pedido é aplicado quando o tempo passar (assim ligar de novo sempre funciona)
+			local now = os.clock()
+			local last = lastSky[plr]
+			if last and now - last < SKY_COOLDOWN then
+				local first = pendingSky[plr] == nil
+				pendingSky[plr] = on
+				if first then
+					task.delay(SKY_COOLDOWN - (now - last), function()
+						local want = pendingSky[plr]
+						pendingSky[plr] = nil
+						if want ~= nil and plr.Parent then
+							lastSky[plr] = os.clock()
+							setSky(plr, want)
+						end
+					end)
+				end
+				return
+			end
+			pendingSky[plr] = nil
+			lastSky[plr] = now
+			setSky(plr, on)
+		end)
+
+		local fireCfgRemote = PouNew("RemoteEvent")
+		fireCfgRemote.Name = "PouFireCfg"
+		fireCfgRemote.Parent = ReplicatedStorage
+
+		fireCfgRemote.OnServerEvent:Connect(function(plr, size, heat, r, g, b)
+			local function num(v) return typeof(v) == "number" and v == v end
+			if num(size) then fireSize = math.clamp(size, 1, 30) end
+			if num(heat) then fireHeat = math.clamp(heat, 1, 30) end
+			if num(r) and num(g) and num(b) then
+				r, g, b = math.clamp(r, 0, 255), math.clamp(g, 0, 255), math.clamp(b, 0, 255)
+				fireColor = Color3.fromRGB(r, g, b)
+				fireColor2 = Color3.fromRGB(r * 0.55, g * 0.55, b * 0.55)
+			end
+			-- aplica nos fogos que já existem
+			for _, model in pairs(fireModels) do
+				for _, d in ipairs(model:GetDescendants()) do
+					if d:IsA("Fire") then
+						d.Size = fireSize
+						d.Heat = fireHeat
+						d.Color = fireColor
+						d.SecondaryColor = fireColor2
+					end
+				end
+			end
+		end)
+
+		Players.PlayerRemoving:Connect(function(plr)
+			removeSky(plr)
+			lastSky[plr] = nil
+			pendingSky[plr] = nil
+			skyTokens[plr] = nil
+		end)
+
+		------------------------------------------------------------------
+		-- Fantasmas na Cabeça
+		-- Marca o jogador com o atributo "PouGhosts" (replica para todos os clientes,
+		-- que desenham as imagens atrás da cabeça dele).
+		------------------------------------------------------------------
+		local ghostRemote = PouNew("RemoteEvent")
+		ghostRemote.Name = "PouGhosts"
+		ghostRemote.Parent = ReplicatedStorage
+
+		ghostRemote.OnServerEvent:Connect(function(plr, on)
+			if typeof(on) ~= "boolean" then return end
+			plr:SetAttribute("PouGhosts", on)
+		end)
+
+		------------------------------------------------------------------
+		-- Tela RGB
+		-- Marca o jogador com o atributo "PouRGB" (replica para todos os clientes,
+		-- que desenham a cor RGB animada por cima da tela).
+		------------------------------------------------------------------
+		local rgbRemote = PouNew("RemoteEvent")
+		rgbRemote.Name = "PouRGB"
+		rgbRemote.Parent = ReplicatedStorage
+
+		rgbRemote.OnServerEvent:Connect(function(plr, on)
+			if typeof(on) ~= "boolean" then return end
+			plr:SetAttribute("PouRGB", on)
+		end)
+
+		------------------------------------------------------------------
+		-- Pele preta em chamas
+		-- Deixa o personagem todo preto e pegando fogo (todos veem).
+		------------------------------------------------------------------
+		local burnRemote = PouNew("RemoteEvent")
+		burnRemote.Name = "PouBurn"
+		burnRemote.Parent = ReplicatedStorage
+
+		local burnOn = {}    -- [player] = true
+		local burnSaved = {} -- [player] = { {instância, propriedade, valor original}, ... }
+		local lastBurn = {}
+
+		local BLACK = Color3.new(0, 0, 0)
+
+		local function clearBurn(plr)
+			local saved = burnSaved[plr]
+			if saved then
+				for _, e in ipairs(saved) do
+					local inst, prop, value = e[1], e[2], e[3]
+					if inst and inst.Parent then
+						pcall(function()
+							inst[prop] = value
+						end)
+					end
+				end
+			end
+			burnSaved[plr] = nil
+
+			local char = plr.Character
+			if char then
+				for _, d in ipairs(char:GetDescendants()) do
+					if d.Name == "PouFire" or d.Name == "PouFireLight" then
+						d:Destroy()
+					end
+				end
+			end
+		end
+
+		local function applyBurn(plr)
+			clearBurn(plr)
+			local char = plr.Character
+			if not char then return end
+
+			local saved = {}
+			burnSaved[plr] = saved
+
+			for _, d in ipairs(char:GetDescendants()) do
+				if d:IsA("BasePart") and d.Name ~= "HumanoidRootPart" then
+					table.insert(saved, { d, "Color", d.Color })
+					d.Color = BLACK
+
+					-- fogo nas partes do corpo
+					if d.Parent == char then
+						local fire = Instance.new("Fire")
+						fire.Name = "PouFire"
+						fire.Size = 6
+						fire.Heat = 10
+						fire.Color = Color3.fromRGB(255, 120, 0)
+						fire.SecondaryColor = Color3.fromRGB(255, 40, 0)
+						fire.Parent = d
+					end
+				elseif d:IsA("Shirt") or d:IsA("Pants") or d:IsA("ShirtGraphic") then
+					table.insert(saved, { d, "Color3", d.Color3 })
+					d.Color3 = BLACK
+				elseif d:IsA("SpecialMesh") then
+					table.insert(saved, { d, "VertexColor", d.VertexColor })
+					d.VertexColor = Vector3.new(0, 0, 0)
+				elseif d:IsA("SurfaceAppearance") then
+					table.insert(saved, { d, "Color", d.Color })
+					d.Color = BLACK
+				end
+			end
+
+			local head = char:FindFirstChild("Head")
+			if head then
+				local light = Instance.new("PointLight")
+				light.Name = "PouFireLight"
+				light.Color = Color3.fromRGB(255, 110, 20)
+				light.Range = 14
+				light.Brightness = 2
+				light.Parent = head
+			end
+		end
+
+		-- se o jogador renascer com a opção ligada, aplica de novo
+		local function hookBurnPlayer(plr)
+			plr.CharacterAppearanceLoaded:Connect(function()
+				if burnOn[plr] then
+					task.wait(0.2)
+					if burnOn[plr] then
+						applyBurn(plr)
+					end
+				end
+			end)
+		end
+		for _, p in ipairs(Players:GetPlayers()) do
+			hookBurnPlayer(p)
+		end
+		Players.PlayerAdded:Connect(hookBurnPlayer)
+
+		burnRemote.OnServerEvent:Connect(function(plr, on)
+			if typeof(on) ~= "boolean" then return end
+			local now = os.clock()
+			if lastBurn[plr] and now - lastBurn[plr] < 0.3 then return end
+			lastBurn[plr] = now
+
+			if on then
+				burnOn[plr] = true
+				applyBurn(plr)
+			else
+				burnOn[plr] = nil
+				clearBurn(plr)
+			end
+		end)
+
+		Players.PlayerRemoving:Connect(function(plr)
+			burnOn[plr] = nil
+			burnSaved[plr] = nil
+			lastBurn[plr] = nil
+		end)
+
+		------------------------------------------------------------------
+		-- Tamanho do personagem, Rastro colorido e Aura arco-íris (todos veem)
+		-- O cliente manda: FireServer(tipo, ligado, valor)
+		------------------------------------------------------------------
+		local fxRemote = PouNew("RemoteEvent")
+		fxRemote.Name = "PouFx"
+		fxRemote.Parent = ReplicatedStorage
+
+		local RAINBOW = ColorSequence.new({
+			ColorSequenceKeypoint.new(0, Color3.fromRGB(255, 0, 0)),
+			ColorSequenceKeypoint.new(0.17, Color3.fromRGB(255, 140, 0)),
+			ColorSequenceKeypoint.new(0.33, Color3.fromRGB(255, 240, 0)),
+			ColorSequenceKeypoint.new(0.5, Color3.fromRGB(0, 220, 60)),
+			ColorSequenceKeypoint.new(0.67, Color3.fromRGB(0, 140, 255)),
+			ColorSequenceKeypoint.new(0.83, Color3.fromRGB(110, 40, 255)),
+			ColorSequenceKeypoint.new(1, Color3.fromRGB(255, 0, 200)),
+		})
+
+		local fxState = {} -- [player] = { trail = true, aura = true, size = 1.5 }
+		local FX_NAMES = {
+			trail = { "PouTrail", "PouTrailA0", "PouTrailA1" },
+			aura = { "PouAura" },
+		}
+
+		local function removeFx(char, kind)
+			local names = FX_NAMES[kind]
+			for _, d in ipairs(char:GetDescendants()) do
+				if table.find(names, d.Name) then
+					d:Destroy()
+				end
+			end
+		end
+
+		local function applyFx(plr, kind)
+			local char = plr.Character
+			local root = char and char:FindFirstChild("HumanoidRootPart")
+			if not root then return end
+
+			removeFx(char, kind)
+			if not (fxState[plr] and fxState[plr][kind]) then return end
+
+			if kind == "trail" then
+				local a0 = Instance.new("Attachment")
+				a0.Name = "PouTrailA0"
+				a0.Position = Vector3.new(0, 1.6, 0)
+				a0.Parent = root
+				local a1 = Instance.new("Attachment")
+				a1.Name = "PouTrailA1"
+				a1.Position = Vector3.new(0, -1.6, 0)
+				a1.Parent = root
+
+				local trail = Instance.new("Trail")
+				trail.Name = "PouTrail"
+				trail.Attachment0 = a0
+				trail.Attachment1 = a1
+				trail.Color = RAINBOW
+				trail.Lifetime = 1.2
+				trail.MinLength = 0.05
+				trail.LightEmission = 1
+				trail.FaceCamera = true
+				trail.Transparency = NumberSequence.new({
+					NumberSequenceKeypoint.new(0, 0),
+					NumberSequenceKeypoint.new(1, 1),
+				})
+				trail.Parent = root
+			elseif kind == "aura" then
+				local pe = Instance.new("ParticleEmitter")
+				pe.Name = "PouAura"
+				pe.Texture = "rbxasset://textures/particles/sparkles_main.dds"
+				pe.Color = RAINBOW
+				pe.LightEmission = 1
+				pe.Rate = 60
+				pe.Lifetime = NumberRange.new(1, 1.8)
+				pe.Speed = NumberRange.new(1, 3)
+				pe.SpreadAngle = Vector2.new(180, 180)
+				pe.Rotation = NumberRange.new(0, 360)
+				pe.RotSpeed = NumberRange.new(-60, 60)
+				pe.Size = NumberSequence.new({
+					NumberSequenceKeypoint.new(0, 0.7),
+					NumberSequenceKeypoint.new(1, 0),
+				})
+				pe.Transparency = NumberSequence.new({
+					NumberSequenceKeypoint.new(0, 0.1),
+					NumberSequenceKeypoint.new(1, 1),
+				})
+				pe.Parent = root
+			end
+		end
+
+		local function applySize(plr)
+			local char = plr.Character
+			if not char then return end
+			local factor = (fxState[plr] and fxState[plr].size) or 1
+			pcall(function()
+				-- guarda o tamanho original do personagem para poder voltar a ele
+				local base = char:GetAttribute("PouBaseScale")
+				if not base then
+					base = char:GetScale()
+					char:SetAttribute("PouBaseScale", base)
+				end
+				local target = base * factor
+				if math.abs(char:GetScale() - target) > 0.001 then
+					char:ScaleTo(target)
+				end
+			end)
+		end
+
+		fxRemote.OnServerEvent:Connect(function(plr, kind, on, value)
+			if typeof(on) ~= "boolean" then return end
+			if kind ~= "trail" and kind ~= "aura" and kind ~= "size" then return end
+
+			fxState[plr] = fxState[plr] or {}
+			if kind == "size" then
+				if on and typeof(value) == "number" and value == value then
+					fxState[plr].size = math.clamp(value, 0.2, 6)
+				else
+					fxState[plr].size = nil
+				end
+				applySize(plr)
+			else
+				fxState[plr][kind] = on or nil
+				applyFx(plr, kind)
+			end
+		end)
+
+		-- se o jogador renascer com algo ligado, aplica de novo
+		local function hookFxPlayer(plr)
+			plr.CharacterAppearanceLoaded:Connect(function()
+				task.wait(0.2)
+				if fxState[plr] then
+					applyFx(plr, "trail")
+					applyFx(plr, "aura")
+					applySize(plr)
+				end
+			end)
+		end
+		for _, p in ipairs(Players:GetPlayers()) do
+			hookFxPlayer(p)
+		end
+		Players.PlayerAdded:Connect(hookFxPlayer)
+
+		Players.PlayerRemoving:Connect(function(plr)
+			fxState[plr] = nil
+		end)
+
+		------------------------------------------------------------------
+		-- Mostrar Imagem para Todos
+		------------------------------------------------------------------
+		local showImageRemote = PouNew("RemoteEvent")
+		showImageRemote.Name = "PouShowImage"
+		showImageRemote.Parent = ReplicatedStorage
+
+		local lastShowImage = {}
+		showImageRemote.OnServerEvent:Connect(function(plr)
+			local now = os.clock()
+			if lastShowImage[plr] and now - lastShowImage[plr] < 3 then return end
+			lastShowImage[plr] = now
+			showImageRemote:FireAllClients()
+		end)
+
+		Players.PlayerRemoving:Connect(function(plr)
+			lastShowImage[plr] = nil
+		end)
+
+		------------------------------------------------------------------
+		-- Mensagem na Tela (o texto passa pelo filtro do Roblox antes de ir para todos)
+		------------------------------------------------------------------
+		local TextService = game:GetService("TextService")
+
+		local messageRemote = PouNew("RemoteEvent")
+		messageRemote.Name = "PouMessage"
+		messageRemote.Parent = ReplicatedStorage
+
+		local lastMessage = {}
+		messageRemote.OnServerEvent:Connect(function(plr, text)
+			if typeof(text) ~= "string" then return end
+			text = string.sub(text, 1, 120)
+			if string.gsub(text, "%s", "") == "" then return end
+
+			local now = os.clock()
+			if lastMessage[plr] and now - lastMessage[plr] < 3 then return end
+			lastMessage[plr] = now
+
+			local ok, filtered = true, text
+			if ok and type(filtered) == "string" and filtered ~= "" then
+				messageRemote:FireAllClients(filtered, plr.DisplayName)
+			end
+		end)
+
+		Players.PlayerRemoving:Connect(function(plr)
+			lastMessage[plr] = nil
+		end)
+
+		------------------------------------------------------------------
+		-- Tocador de Música (uma música para todos, em loop)
+		-- O áudio precisa ser seu (ou do dono do jogo) ou do Roblox, senão fica mudo.
+		------------------------------------------------------------------
+		local SoundService = game:GetService("SoundService")
+
+		local musicRemote = PouNew("RemoteEvent")
+		musicRemote.Name = "PouMusic"
+		musicRemote.Parent = ReplicatedStorage
+
+		local musicSound = nil
+		local lastMusic = {}
+
+		musicRemote.OnServerEvent:Connect(function(plr, action, id, volume)
+			if action == "stop" then
+				if musicSound then
+					musicSound:Destroy()
+					musicSound = nil
+				end
+				return
+			end
+
+			local vol = 0.5
+			if typeof(volume) == "number" and volume == volume then
+				vol = math.clamp(volume, 0, 1)
+			end
+
+			if action == "volume" then
+				if musicSound then musicSound.Volume = vol end
+				return
+			end
+
+			if action == "play" then
+				if typeof(id) ~= "number" or id ~= id or id < 1 or id > 1e14 or id % 1 ~= 0 then return end
+				local now = os.clock()
+				if lastMusic[plr] and now - lastMusic[plr] < 1 then return end
+				lastMusic[plr] = now
+
+				if musicSound then musicSound:Destroy() end
+				musicSound = Instance.new("Sound")
+				musicSound.Name = "PouMusicGlobal"
+				musicSound.SoundId = "rbxassetid://" .. string.format("%d", id)
+				musicSound.Volume = vol
+				musicSound.Looped = true
+				musicSound.Parent = SoundService
+				musicSound:Play()
+			end
+		end)
+
+		Players.PlayerRemoving:Connect(function(plr)
+			lastMusic[plr] = nil
+		end)
+
+
+		------------------------------------------------------------------
+		-- Ajudas para os recursos abaixo
+		------------------------------------------------------------------
+		local RunService = game:GetService("RunService")
+
+		-- nome do filho de workspace que contém essa instância (para ignorar coisas "Pou...")
+		local function topLevelName(inst)
+			local cur = inst
+			while cur and cur.Parent ~= workspace do
+				cur = cur.Parent
+			end
+			return cur and cur.Name or ""
+		end
+
+		-- true se a peça faz parte de um personagem (jogador ou NPC)
+		local function belongsToCharacter(inst)
+			local cur = inst.Parent
+			while cur and cur ~= workspace do
+				if cur:IsA("Model") and cur:FindFirstChildOfClass("Humanoid") then
+					return true
+				end
+				cur = cur.Parent
+			end
+			return false
+		end
+
+		------------------------------------------------------------------
+		-- Objetos em Órbita
+		-- Pega os objetos soltos do mapa e gira rápido em volta de quem ligou.
+		-- Os objetos não colidem com quem ligou; quem encostar neles é arremessado.
+		------------------------------------------------------------------
+		local orbitRemote = PouNew("RemoteEvent")
+		orbitRemote.Name = "PouOrbit"
+		orbitRemote.Parent = ReplicatedStorage
+
+		local flingRemote = PouNew("RemoteEvent")
+		flingRemote.Name = "PouFling"
+		flingRemote.Parent = ReplicatedStorage
+
+		local ORBIT_MAX_PARTS = 300     -- limite de objetos girando por jogador
+		local ORBIT_SPEED = 5           -- velocidade da órbita (radianos por segundo)
+		local ORBIT_MIN_RADIUS = 9      -- raio do anel mais próximo, em studs
+		local ORBIT_RING_GAP = 4        -- distância entre um anel e outro
+		local ORBIT_RINGS = 4           -- quantos anéis
+		local ORBIT_MAX_SIZE = 150      -- ignora só os gigantes (prédios inteiros)
+		local ORBIT_RESCAN = 3          -- segundos entre buscas por objetos novos
+		local FLING_POWER = 170         -- força horizontal do arremesso
+		local FLING_UP = 95             -- força para cima do arremesso
+		local FLING_COOLDOWN = 1.2      -- segundos até a mesma pessoa poder ser arremessada de novo
+
+		local orbits = {}           -- [player] = { list = { entradas }, rescan = número }
+		local claimed = {}          -- [peça raiz] = player
+		local flingCooldown = {}    -- [player] = os.clock()
+		local lastOrbitToggle = {}  -- [player] = os.clock()
+		local orbitAngle = 0
+		local orbitSpeed = ORBIT_SPEED         -- mudam pela configuração (PouOrbitCfg)
+		local orbitDistance = ORBIT_MIN_RADIUS
+
+		local function onOrbitTouch(owner, part, hit)
+			local model = hit:FindFirstAncestorOfClass("Model")
+			if not model then return end
+			local victim = Players:GetPlayerFromCharacter(model)
+			if not victim or victim == owner then return end -- quem ligou nunca é arremessado
+
+			local now = os.clock()
+			if flingCooldown[victim] and now - flingCooldown[victim] < FLING_COOLDOWN then return end
+			local vRoot = model:FindFirstChild("HumanoidRootPart")
+			if not vRoot then return end
+			flingCooldown[victim] = now
+
+			local away = vRoot.Position - part.Position
+			away = Vector3.new(away.X, 0, away.Z)
+			if away.Magnitude < 0.1 then
+				away = Vector3.new(math.random() + 0.1, 0, math.random() - 0.5)
+			end
+			local vel = away.Unit * FLING_POWER + Vector3.new(0, FLING_UP, 0)
+
+			-- o cliente da vítima é quem manda no próprio personagem, então ele aplica a velocidade
+			flingRemote:FireClient(victim, vel)
+			pcall(function()
+				vRoot.AssemblyLinearVelocity = vel
+			end)
+		end
+
+		-- placa grande e achatada = chão (fica no lugar para você não cair no vazio)
+		local function isSlab(p)
+			local sz = p.Size
+			local lo = math.min(sz.X, sz.Y, sz.Z)
+			local hi = math.max(sz.X, sz.Y, sz.Z)
+			local mid = sz.X + sz.Y + sz.Z - lo - hi
+			return lo <= 30 and mid >= 60
+		end
+
+		-- procura objetos para girar: primeiro os soltos (sem Anchored); se faltar, objetos pequenos
+		-- do mapa que estão ancorados (decoração, caixas, etc.) também entram
+		local function collectLoose(owner, limit)
+			local ownerRoot = owner.Character and owner.Character:FindFirstChild("HumanoidRootPart")
+			if not ownerRoot then return {} end
+
+			local seen, loose, fixed = {}, {}, {}
+			for _, d in ipairs(workspace:GetDescendants()) do
+				if d:IsA("BasePart") and not d:IsA("Terrain") then
+					if not d.Anchored then
+						local root = d.AssemblyRootPart
+						if root and not seen[root] then
+							seen[root] = true
+							if not root.Anchored
+								and not claimed[root]
+								and root.Size.Magnitude <= ORBIT_MAX_SIZE
+								and string.sub(topLevelName(root), 1, 3) ~= "Pou"
+								and not belongsToCharacter(root) then
+								table.insert(loose, root)
+							end
+						end
+					elseif not seen[d] then
+						seen[d] = true
+						if not claimed[d]
+							and d.Size.Magnitude <= ORBIT_MAX_SIZE
+							and not isSlab(d)
+							and d.Transparency < 0.9
+							and not d:IsA("SpawnLocation")
+							and string.sub(topLevelName(d), 1, 3) ~= "Pou"
+							and not belongsToCharacter(d) then
+							table.insert(fixed, d)
+						end
+					end
+				end
+			end
+
+			-- os mais próximos primeiro
+			local origin = ownerRoot.Position
+			local function byDistance(a, b)
+				return (a.Position - origin).Magnitude < (b.Position - origin).Magnitude
+			end
+			table.sort(loose, byDistance)
+			table.sort(fixed, byDistance)
+
+			local list = {}
+			for _, p in ipairs(loose) do
+				if #list >= limit then break end
+				table.insert(list, p)
+			end
+			for _, p in ipairs(fixed) do
+				if #list >= limit then break end
+				table.insert(list, p)
+			end
+			return list
+		end
+
+		local function claimPart(owner, o, root)
+			local wasAnchored = root.Anchored
+			local origCF = root.CFrame
+			local parts, conns = {}, {}
+			if wasAnchored then
+				table.insert(parts, { part = root, canCollide = root.CanCollide })
+			else
+				local hasRoot = false
+				for _, p in ipairs(root:GetConnectedParts(true)) do
+					if p == root then hasRoot = true end
+					table.insert(parts, { part = p, canCollide = p.CanCollide })
+				end
+				if not hasRoot then
+					table.insert(parts, { part = root, canCollide = root.CanCollide })
+				end
+			end
+
+			for _, e in ipairs(parts) do
+				-- sem colisão: o objeto nunca empurra nem bate no seu personagem
+				e.part.CanCollide = false
+				table.insert(conns, e.part.Touched:Connect(function(hit)
+					onOrbitTouch(owner, e.part, hit)
+				end))
+			end
+			root.Anchored = true
+			claimed[root] = owner
+
+			local index = #o.list + 1
+			local layer = (index - 1) % ORBIT_RINGS
+			table.insert(o.list, {
+				root = root,
+				parts = parts,
+				conns = conns,
+				wasAnchored = wasAnchored,
+				origCF = origCF,
+				layer = layer,
+				height = (layer - (ORBIT_RINGS - 1) / 2) * 2.5 + 1,
+				phase = index * 2.399963, -- ângulo dourado: espalha bem pelo anel
+				tilt = math.random() * 6,
+				tiltSpeed = 2 + math.random() * 4,
+			})
+		end
+
+		local function releaseEntry(e)
+			claimed[e.root] = nil
+			for _, c in ipairs(e.conns) do
+				c:Disconnect()
+			end
+			for _, pe in ipairs(e.parts) do
+				if pe.part.Parent then
+					pe.part.CanCollide = pe.canCollide
+				end
+			end
+			if e.root.Parent then
+				if e.wasAnchored then
+					e.root.CFrame = e.origCF -- objeto do mapa volta para o lugar de origem
+				else
+					e.root.Anchored = false
+					e.root.AssemblyLinearVelocity = Vector3.zero
+					e.root.AssemblyAngularVelocity = Vector3.zero
+				end
+			end
+		end
+
+		local function stopOrbit(plr)
+			local o = orbits[plr]
+			if not o then return end
+			orbits[plr] = nil
+			for _, e in ipairs(o.list) do
+				releaseEntry(e)
+			end
+		end
+
+		local function fillOrbit(plr, o)
+			local room = ORBIT_MAX_PARTS - #o.list
+			if room <= 0 then return end
+			for _, root in ipairs(collectLoose(plr, room)) do
+				claimPart(plr, o, root)
+			end
+		end
+
+		local orbitInfoRemote = PouNew("RemoteEvent")
+		orbitInfoRemote.Name = "PouOrbitInfo"
+		orbitInfoRemote.Parent = ReplicatedStorage
+
+		local function startOrbit(plr)
+			stopOrbit(plr)
+			local o = { list = {}, rescan = ORBIT_RESCAN }
+			orbits[plr] = o
+			fillOrbit(plr, o)
+			orbitInfoRemote:FireClient(plr, #o.list)
+		end
+
+		RunService.Heartbeat:Connect(function(dt)
+			if next(orbits) == nil then return end
+			orbitAngle += dt * orbitSpeed
+
+			for plr, o in pairs(orbits) do
+				-- tira da lista o que foi destruído e procura objetos novos de tempos em tempos
+				o.rescan -= dt
+				if o.rescan <= 0 then
+					o.rescan = ORBIT_RESCAN
+					for i = #o.list, 1, -1 do
+						local e = o.list[i]
+						if not e.root.Parent then
+							releaseEntry(e)
+							table.remove(o.list, i)
+						end
+					end
+					fillOrbit(plr, o)
+				end
+
+				local root = plr.Character and plr.Character:FindFirstChild("HumanoidRootPart")
+				if root then
+					local center = root.Position
+					for _, e in ipairs(o.list) do
+						if e.root.Parent then
+							local a = orbitAngle + e.phase
+							local radius = orbitDistance + e.layer * ORBIT_RING_GAP
+							local y = e.height + math.sin(orbitAngle * 1.5 + e.phase) * 1.5
+							local pos = center + Vector3.new(math.cos(a) * radius, y, math.sin(a) * radius)
+							e.tilt += dt * e.tiltSpeed
+							e.root.CFrame = CFrame.new(pos) * CFrame.Angles(e.tilt, e.tilt * 0.7, 0)
+						end
+					end
+				end
+			end
+		end)
+
+		orbitRemote.OnServerEvent:Connect(function(plr, on)
+			if typeof(on) ~= "boolean" then return end
+			if on then
+				local now = os.clock()
+				if lastOrbitToggle[plr] and now - lastOrbitToggle[plr] < 0.5 then return end
+				lastOrbitToggle[plr] = now
+				startOrbit(plr)
+			else
+				stopOrbit(plr) -- desligar nunca é bloqueado
+			end
+		end)
+
+		-- configuração da órbita: velocidade (rad/s) e distância do anel mais próximo (studs)
+		local orbitCfgRemote = PouNew("RemoteEvent")
+		orbitCfgRemote.Name = "PouOrbitCfg"
+		orbitCfgRemote.Parent = ReplicatedStorage
+
+		orbitCfgRemote.OnServerEvent:Connect(function(plr, speed, distance)
+			if typeof(speed) == "number" and speed == speed then
+				orbitSpeed = math.clamp(speed, 0.5, 30)
+			end
+			if typeof(distance) == "number" and distance == distance then
+				orbitDistance = math.clamp(distance, 3, 80)
+			end
+		end)
+
+		Players.PlayerRemoving:Connect(function(plr)
+			stopOrbit(plr)
+			flingCooldown[plr] = nil
+			lastOrbitToggle[plr] = nil
+		end)
+
+		------------------------------------------------------------------
+		-- Aviso de Jogo Crackeado
+		-- Fica na tela de todos (em hebraico, no meio, pequeno, com a tela cinza
+		-- transparente) e só some quando a opção for desligada.
+		------------------------------------------------------------------
+		local crackRemote = PouNew("RemoteEvent")
+		crackRemote.Name = "PouCrack"
+		crackRemote.Parent = ReplicatedStorage
+
+		local crackShowRemote = PouNew("RemoteEvent")
+		crackShowRemote.Name = "PouCrackShow"
+		crackShowRemote.Parent = ReplicatedStorage
+
+		local crackOwner = nil -- quem ligou; o aviso fica na tela de todos até alguém desligar
+
+		crackRemote.OnServerEvent:Connect(function(plr, on)
+			if typeof(on) ~= "boolean" then return end
+			crackOwner = on and plr or nil
+			crackShowRemote:FireAllClients(on)
+		end)
+
+		-- quem entra com o aviso ligado também vê
+		Players.PlayerAdded:Connect(function(plr)
+			if crackOwner then
+				task.delay(3, function()
+					if crackOwner and plr.Parent then
+						crackShowRemote:FireClient(plr, true)
+					end
+				end)
+			end
+		end)
+
+		Players.PlayerRemoving:Connect(function(plr)
+			if crackOwner == plr then
+				crackOwner = nil
+				crackShowRemote:FireAllClients(false)
+			end
+		end)
+
+		------------------------------------------------------------------
+		-- Chão Girando Inclinado
+		-- Pega os chãos grandes do mapa (Baseplate etc.), inclina 75° e gira.
+		-- Terrain não pode ser girado: se não houver nenhum chão em peça, cria uma plataforma
+		-- grande no chão para girar.
+		------------------------------------------------------------------
+		local floorRemote = PouNew("RemoteEvent")
+		floorRemote.Name = "PouFloorSpin"
+		floorRemote.Parent = ReplicatedStorage
+
+		local FLOOR_TILT_DEFAULT = 75  -- inclinação padrão, em graus
+		local FLOOR_MAX_PARTS = 600
+		local FLOOR_FALLBACK_SIZE = 600
+
+		local floorState = nil -- { owner, list = { {part, cf, rot, fallback} }, angle, speed }
+
+		local function halfHeight(p)
+			local cf, sz = p.CFrame, p.Size
+			return (math.abs(cf.RightVector.Y) * sz.X + math.abs(cf.UpVector.Y) * sz.Y + math.abs(cf.LookVector.Y) * sz.Z) / 2
+		end
+
+		-- Acha o chão de verdade: a peça sob os pés de quem ligou + todas as peças ancoradas
+		-- cujo topo está na mesma altura. Tudo gira junto, como uma placa só, em volta de quem ligou.
+		local function collectFloors(plr)
+			local root = plr.Character and plr.Character:FindFirstChild("HumanoidRootPart")
+			if not root then return nil end
+
+			local chars = {}
+			for _, p in ipairs(Players:GetPlayers()) do
+				if p.Character then table.insert(chars, p.Character) end
+			end
+			local params = RaycastParams.new()
+			params.FilterType = Enum.RaycastFilterType.Exclude
+			params.FilterDescendantsInstances = chars
+			local hit = workspace:Raycast(root.Position, Vector3.new(0, -300, 0), params)
+			local groundY = hit and hit.Position.Y or (root.Position.Y - 3)
+			local pivot = CFrame.new(root.Position.X, groundY, root.Position.Z)
+			local inv = pivot:Inverse()
+
+			local list, seen = {}, {}
+			local function add(p, fallback)
+				seen[p] = true
+				table.insert(list, { part = p, cf = p.CFrame, rel = inv * p.CFrame, fallback = fallback })
+			end
+
+			local under = hit and hit.Instance
+			if under and under:IsA("BasePart") and not under:IsA("Terrain") and under.Anchored then
+				add(under, false)
+			end
+
+			for _, d in ipairs(workspace:GetDescendants()) do
+				if #list >= FLOOR_MAX_PARTS then break end
+				if d:IsA("BasePart") and not d:IsA("Terrain") and d.Anchored and d.CanCollide
+					and not seen[d]
+					and string.sub(topLevelName(d), 1, 3) ~= "Pou"
+					and not belongsToCharacter(d) then
+					local hh = halfHeight(d)
+					local flat = Vector3.new(d.Position.X - pivot.Position.X, 0, d.Position.Z - pivot.Position.Z).Magnitude
+					if hh * 2 <= 40 and math.abs(d.Position.Y + hh - groundY) <= 4 and flat <= 1500 then
+						add(d, false)
+					end
+				end
+			end
+
+			if #list == 0 then
+				-- o chão é Terrain (o Roblox não deixa girar Terrain): cria uma plataforma no lugar
+				local plat = Instance.new("Part")
+				plat.Name = "PouSpinFloor"
+				plat.Anchored = true
+				plat.Material = Enum.Material.SmoothPlastic
+				plat.Color = Color3.fromRGB(60, 60, 72)
+				plat.Size = Vector3.new(FLOOR_FALLBACK_SIZE, 2, FLOOR_FALLBACK_SIZE)
+				plat.CFrame = pivot * CFrame.new(0, -1 + 0.05, 0)
+				plat.Parent = workspace
+				add(plat, true)
+			end
+			return list, pivot
+		end
+
+		local function stopFloor()
+			local st = floorState
+			if not st then return end
+			floorState = nil
+			local parts, cfs = {}, {}
+			for _, e in ipairs(st.list) do
+				if e.fallback then
+					e.part:Destroy()
+				elseif e.part.Parent then
+					table.insert(parts, e.part)
+					table.insert(cfs, e.cf)
+				end
+			end
+			if #parts > 0 then
+				workspace:BulkMoveTo(parts, cfs, Enum.BulkMoveMode.FireCFrameChanged)
+			end
+		end
+
+		RunService.Heartbeat:Connect(function(dt)
+			local st = floorState
+			if not st then return end
+			st.angle += dt * st.speed
+			-- placa inclinada que gira em volta do eixo vertical (o lado inclinado vai rodando)
+			local spin = st.pivot * CFrame.Angles(0, st.angle, 0) * CFrame.Angles(math.rad(st.tilt), 0, 0)
+			local parts, cfs = {}, {}
+			for _, e in ipairs(st.list) do
+				if e.part.Parent then
+					table.insert(parts, e.part)
+					table.insert(cfs, spin * e.rel)
+				end
+			end
+			if #parts > 0 then
+				workspace:BulkMoveTo(parts, cfs, Enum.BulkMoveMode.FireCFrameChanged)
+			end
+		end)
+
+		floorRemote.OnServerEvent:Connect(function(plr, on, speed, tilt)
+			if typeof(on) ~= "boolean" then return end
+			local sp = 1 -- radianos por segundo (slider 10 = 1)
+			if typeof(speed) == "number" and speed == speed then
+				sp = math.clamp(speed, 0, 30) * 0.1
+			end
+			local tl = FLOOR_TILT_DEFAULT
+			if typeof(tilt) == "number" and tilt == tilt then
+				tl = math.clamp(tilt, 0, 180)
+			end
+
+			if on then
+				if floorState then
+					floorState.speed = sp -- já ligado: só muda velocidade e inclinação
+					floorState.tilt = tl
+					return
+				end
+				local list, pivot = collectFloors(plr)
+				if not list then return end
+				floorState = { owner = plr, list = list, pivot = pivot, angle = 0, speed = sp, tilt = tl }
+			else
+				stopFloor()
+			end
+		end)
+
+		Players.PlayerRemoving:Connect(function(plr)
+			if floorState and floorState.owner == plr then
+				stopFloor()
+			end
+		end)
+
+
+		------------------------------------------------------------------
+		-- Part Giratória
+		-- Você pega uma part com o mouse; ela gira muito rápido em torno dela mesma e segue o
+		-- mouse. Quem ela tocar (jogador, NPC ou objeto solto) é arremessado para longe.
+		-- Pedidos do cliente: "grab" (part, velocidade), "move" (posição), "speed", "release".
+		------------------------------------------------------------------
+		local grabRemote = PouNew("RemoteEvent")
+		grabRemote.Name = "PouGrab"
+		grabRemote.Parent = ReplicatedStorage
+
+		local GRAB_MAX_SIZE = 2048  -- limite de tamanho da part
+		local GRAB_REACH = 500      -- distância máxima entre você e a part, em studs
+		local GRAB_FOLLOW = 18      -- quão rápido a part segue o mouse
+		local GRAB_FLING = 260      -- força horizontal do arremesso
+		local GRAB_FLING_UP = 120   -- força para cima
+		local GRAB_COOLDOWN = 0.6   -- segundos até arremessar a mesma coisa de novo
+
+		local grabs = {}                                  -- [player] = estado da part segurada
+		local grabHit = setmetatable({}, { __mode = "k" }) -- [instância] = os.clock() do último arremesso
+
+		local function awayVelocity(from, to)
+			local away = Vector3.new(from.X - to.X, 0, from.Z - to.Z)
+			if away.Magnitude < 0.1 then
+				away = Vector3.new(math.random() + 0.1, 0, math.random() - 0.5)
+			end
+			return away.Unit * GRAB_FLING + Vector3.new(0, GRAB_FLING_UP, 0)
+		end
+
+		local function onGrabTouch(owner, part, hit)
+			local now = os.clock()
+			local model = hit:FindFirstAncestorOfClass("Model")
+			local hum = model and model:FindFirstChildOfClass("Humanoid")
+
+			-- pessoa (jogador ou NPC)
+			if model and hum then
+				local victim = Players:GetPlayerFromCharacter(model)
+				if victim == owner then return end
+				local vRoot = model:FindFirstChild("HumanoidRootPart")
+				if not vRoot then return end
+				if grabHit[vRoot] and now - grabHit[vRoot] < GRAB_COOLDOWN then return end
+				grabHit[vRoot] = now
+				local vel = awayVelocity(vRoot.Position, part.Position)
+				if victim then
+					flingRemote:FireClient(victim, vel) -- o cliente da vítima aplica a velocidade
+				end
+				pcall(function()
+					vRoot.AssemblyLinearVelocity = vel
+				end)
+				return
+			end
+
+			-- objeto solto
+			if hit:IsA("BasePart") and not hit.Anchored and hit ~= part then
+				local root = hit.AssemblyRootPart
+				if not root or root.Anchored or claimed[root] then return end
+				if string.sub(topLevelName(root), 1, 3) == "Pou" then return end
+				if grabHit[root] and now - grabHit[root] < GRAB_COOLDOWN then return end
+				grabHit[root] = now
+				pcall(function()
+					root:SetNetworkOwner(nil) -- o servidor passa a controlar o objeto para ele voar de verdade
+				end)
+				root.AssemblyLinearVelocity = awayVelocity(root.Position, part.Position)
+			end
+		end
+
+		local function releaseGrab(plr, notify)
+			local g = grabs[plr]
+			if not g then return end
+			grabs[plr] = nil
+			for _, c in ipairs(g.conns) do
+				c:Disconnect()
+			end
+			claimed[g.part] = nil
+			for _, pe in ipairs(g.parts) do
+				if pe.part.Parent then
+					pe.part.CanCollide = pe.canCollide
+				end
+			end
+			-- peça que era solta volta a cair; peça do mapa (ancorada) fica onde você largou
+			if g.part.Parent and not g.wasAnchored then
+				g.part.Anchored = false
+				g.part.AssemblyLinearVelocity = Vector3.zero
+				g.part.AssemblyAngularVelocity = Vector3.zero
+			end
+			if notify and plr.Parent then
+				grabRemote:FireClient(plr, "state", false)
+			end
+		end
+
+		-- devolve true, ou false + o motivo (o cliente mostra o motivo na tela)
+		local function validGrabTarget(plr, part)
+			if typeof(part) ~= "Instance" or not part:IsA("BasePart") then return false, "Isso não é uma part" end
+			if part:IsA("Terrain") then return false, "Terrain não pode ser segurado" end
+			if not part:IsDescendantOf(workspace) then return false, "Part fora do mapa" end
+			if claimed[part] or claimed[part.AssemblyRootPart] then return false, "Essa part já está em uso (órbita ou outro jogador)" end
+			if part.Size.Magnitude > GRAB_MAX_SIZE then return false, "Part grande demais" end
+			if string.sub(topLevelName(part), 1, 3) == "Pou" then return false, "Essa part é do Pou e não pode ser segurada" end
+			if belongsToCharacter(part) then return false, "Não dá para segurar personagens" end
+			local root = plr.Character and plr.Character:FindFirstChild("HumanoidRootPart")
+			if not root then return false, "Seu personagem não foi encontrado" end
+			if (part.Position - root.Position).Magnitude > GRAB_REACH then return false, "Part longe demais" end
+			return true
+		end
+
+		grabRemote.OnServerEvent:Connect(function(plr, action, a, b)
+			if action == "grab" then
+				local ok, reason = validGrabTarget(plr, a)
+				if not ok then
+					grabRemote:FireClient(plr, "state", false, reason)
+					return
+				end
+				releaseGrab(plr, false)
+
+				local part = a
+				local wasAnchored = part.Anchored
+				local parts, conns = {}, {}
+				if wasAnchored then
+					table.insert(parts, { part = part, canCollide = part.CanCollide })
+				else
+					local hasPart = false
+					for _, p in ipairs(part:GetConnectedParts(true)) do
+						if p == part then hasPart = true end
+						table.insert(parts, { part = p, canCollide = p.CanCollide })
+					end
+					if not hasPart then
+						table.insert(parts, { part = part, canCollide = part.CanCollide })
+					end
+				end
+				for _, e in ipairs(parts) do
+					e.part.CanCollide = false -- não empurra nem bate em você
+					table.insert(conns, e.part.Touched:Connect(function(hit)
+						onGrabTouch(plr, part, hit)
+					end))
+				end
+				part.Anchored = true
+				claimed[part] = plr
+
+				local speed = 40
+				if typeof(b) == "number" and b == b then speed = math.clamp(b, 1, 100) end
+				grabs[plr] = {
+					part = part, parts = parts, conns = conns, wasAnchored = wasAnchored,
+					pos = part.Position, target = part.Position, angle = 0, speed = speed,
+				}
+
+			elseif action == "move" then
+				local g = grabs[plr]
+				local root = plr.Character and plr.Character:FindFirstChild("HumanoidRootPart")
+				if g and root and typeof(a) == "Vector3" and a.Magnitude == a.Magnitude
+					and (a - root.Position).Magnitude <= GRAB_REACH then
+					g.target = a
+				end
+
+			elseif action == "speed" then
+				local g = grabs[plr]
+				if g and typeof(a) == "number" and a == a then
+					g.speed = math.clamp(a, 1, 100)
+				end
+
+			elseif action == "release" then
+				releaseGrab(plr, false)
+			end
+		end)
+
+		RunService.Heartbeat:Connect(function(dt)
+			for plr, g in pairs(grabs) do
+				if not g.part.Parent or not plr.Parent then
+					releaseGrab(plr, true)
+				else
+					g.angle += dt * g.speed -- gira em torno dela mesma, em vários eixos
+					g.pos = g.pos:Lerp(g.target, math.min(1, dt * GRAB_FOLLOW))
+					g.part.CFrame = CFrame.new(g.pos) * CFrame.Angles(g.angle * 0.6, g.angle, g.angle * 0.3)
+				end
+			end
+		end)
+
+		Players.PlayerRemoving:Connect(function(plr)
+			releaseGrab(plr, false)
+		end)
+
+	end)
+	if not okSrv then warn("[Pou Hub] erro no módulo servidor local: " .. tostring(errSrv)) end
+	return folder
+end)()
+
 -- Pou Hub | LocalScript
 -- Coloca em: StarterPlayer > StarterPlayerScripts
 
@@ -5,7 +1850,6 @@ local Players = game:GetService("Players")
 local UserInputService = game:GetService("UserInputService")
 local RunService = game:GetService("RunService")
 local TweenService = game:GetService("TweenService")
-local ReplicatedStorage = game:GetService("ReplicatedStorage")
 
 local player = Players.LocalPlayer
 
@@ -81,6 +1925,119 @@ local function playSound(kind)
 		if snd.Parent then snd:Destroy() end
 	end)
 end
+
+------------------------------------------------------------------
+-- Versão, atualizações e nomes das opções
+------------------------------------------------------------------
+local SCRIPT_VERSION = "2.2.0"
+local CHANGELOG = {
+	{
+		v = "2.2.0", date = "13/12/2026",
+		items = {
+			"Nova opção: Anti-Fling (impede que outros jogadores te arremessem)",
+			"PouServer agora é local e está dentro deste arquivo: um único LocalScript",
+			"Efeitos que dependiam do servidor agora funcionam só na sua tela",
+		},
+	},
+	{
+		v = "2.1.0", date = "12/12/2026",
+		items = {
+			"Nova aba Início: seu perfil e as atualizações do script",
+			"Marcador de Acerto: um X azul quando o tiro causa dano",
+			"Fly: Controles - Space sobe, Ctrl (ou Q) desce, roda do mouse muda a velocidade",
+			"ESP: Cor por Distância e Setas nas Bordas da tela",
+			"Painel: Relógio e FPS em vidro (arrastável)",
+			"Log de Ações: histórico do que você ligou e desligou",
+			"Nomes das opções revisados e variantes agrupadas",
+			"Tela de carregamento com a versão e dicas",
+		},
+	},
+	{
+		v = "2.0.0", date = "12/12/2026",
+		items = {
+			"Liquid Glass: botão para ligar e desligar, mais a cor Transparente",
+			"Fundo preto com espaço e estrelas caindo",
+			"Key system e tela de carregamento redesenhados",
+			"Fly com animação nova e correção do shift lock",
+			"Hitbox Aumentada para todos os jogadores",
+			"Linha do Tiro azul, mais grossa, precisa e só quando o tiro sai",
+			"Funções em ordem alfabética",
+		},
+	},
+}
+local LOAD_TIPS = {
+	"Dica: Space sobe e Ctrl desce com o Fly: Controles ligado",
+	"Dica: a roda do mouse muda a velocidade do Fly",
+	"Dica: Gui: Liquid Glass liga e desliga o vidro",
+	"Dica: a cor Transparente deixa a Gui bem clara",
+	"Dica: o Log de Ações mostra tudo que você ligou",
+	"Dica: veja as novidades na aba Início",
+}
+
+-- Nome exibido (em português) de cada opção. A chave antiga continua sendo
+-- usada por dentro, então suas configurações salvas não se perdem.
+local PT_NAMES = {
+	["Velocidade"] = "Velocidade de Corrida",
+	["Velocidade na Água"] = "Velocidade de Corrida: Na Água",
+	["Velocidade no Ar"] = "Velocidade de Corrida: No Ar",
+	["Fly"] = "Voar (Fly)",
+	["Super Pulo"] = "Pulo Alto",
+	["Planar com o Pulo"] = "Pulo: Planar no Ar",
+	["Bunny Hop"] = "Pulo: Bunny Hop",
+	["Noclip"] = "Atravessar Paredes (Noclip)",
+	["Fling"] = "Arremessar Jogadores (Fling)",
+	["Anti-Fling"] = "Proteção: Anti-Fling",
+	["Teclado"] = "Teclado Virtual",
+	["Campo de Visão"] = "Câmera: Campo de Visão",
+	["Câmera Livre"] = "Câmera: Livre",
+	["Sensibilidade da Câmera"] = "Câmera: Sensibilidade",
+	["Zoom Máximo da Câmera"] = "Câmera: Zoom Máximo",
+	["Zoom Mínimo da Câmera"] = "Câmera: Zoom Mínimo",
+	["Luz Total"] = "Luz Total (Sem Escuridão)",
+	["Invencível"] = "Invencibilidade",
+	["ESP dos Jogadores"] = "ESP: Jogadores",
+	["Nomes dos Jogadores"] = "ESP: Nomes",
+	["Vida dos Jogadores"] = "ESP: Vida (Número)",
+	["ESP: Cor do Time"] = "ESP: Usar Cor do Time",
+	["Outline do ESP"] = "ESP: Contorno",
+	["Barra de Vida"] = "ESP: Barra de Vida",
+	["Item na Mão"] = "ESP: Item na Mão",
+	["Esconder Meu Time"] = "ESP: Esconder Meu Time",
+	["Tracers"] = "ESP: Linhas (Tracers)",
+	["Caixa 2D"] = "ESP: Caixa 2D",
+	["Distância com Cor"] = "ESP: Distância Colorida",
+	["Esqueleto"] = "ESP: Esqueleto",
+	["Cor para Pouca Vida"] = "ESP: Cor de Vida Baixa",
+	["Cor do ESP"] = "ESP: Cor Personalizada",
+	["ESP de Itens"] = "ESP: Itens do Mapa",
+	["Seta do Mais Próximo"] = "ESP: Seta do Mais Próximo",
+	["Alcance do Radar"] = "Radar 2D: Alcance",
+	["Mira"] = "Mira (Crosshair)",
+	["Tamanho da Mira"] = "Mira: Tamanho",
+	["Aimbot: Seta do Mouse"] = "Aimbot: Mirar no Cursor",
+	["Aimbot: Botão Direito"] = "Aimbot: Só com Botão Direito",
+	["Aimbot: Previsão"] = "Aimbot: Previsão de Movimento",
+	["Hitbox: Mostrar"] = "Hitbox: Mostrar Caixa",
+	["Tela RGB"] = "Tela Arco-Íris (RGB)",
+	["Girar"] = "Girar Personagem",
+	["Modo FPS"] = "Modo FPS (Desempenho)",
+	["Teleporte por Clique"] = "Teleporte: Clicar para Ir",
+	["Sem Animação no Teleporte"] = "Teleporte: Sem Animação",
+	["Seguir Jogador"] = "Observar: Seguir Jogador",
+	["Avisar Entrada e Saída"] = "Avisar Quando Jogador Entra ou Sai",
+	["Repetir Caminho em Loop"] = "Caminho: Repetir em Loop",
+	["Cantos da Gui"] = "Gui: Cantos Arredondados",
+	["Transparência da Gui"] = "Gui: Transparência",
+	["Tamanho da Gui"] = "Gui: Tamanho",
+	["Tamanho da Bolinha"] = "Gui: Tamanho da Bolinha",
+	["Fonte da Gui"] = "Gui: Fonte",
+	["Cor do tema"] = "Gui: Cor do Tema",
+	["Volume dos Sons da Gui"] = "Gui: Volume dos Sons",
+	["Liquid Glass"] = "Gui: Liquid Glass",
+	["Modo Compacto"] = "Gui: Modo Compacto",
+	["Lista de Funções Ativas"] = "Gui: Lista de Funções Ativas",
+	["FPS e Ping Flutuante"] = "Painel: FPS e Ping",
+}
 
 ------------------------------------------------------------------
 -- Visual: espaço com estrelas caindo + liquid glass
@@ -587,6 +2544,7 @@ if KEY_SYSTEM or LOADING_SCREEN then
 		btnGrad.Parent = keyBtn
 
 		local keyStatus = mkText(card, "", 15, Enum.Font.GothamMedium, THEME.sub, 396, 22)
+		mkText(card, "v" .. SCRIPT_VERSION, 12, Enum.Font.GothamMedium, THEME.sub, 418, 16)
 
 		keyBtn.MouseEnter:Connect(function()
 			TweenService:Create(keyBtn, TweenInfo.new(0.12), { BackgroundColor3 = THEME.accent:Lerp(WHITE, 0.18) }):Play()
@@ -669,7 +2627,7 @@ if KEY_SYSTEM or LOADING_SCREEN then
 	-- Tela de carregamento
 	----------------------------------------------------------------
 	if LOADING_SCREEN then
-		local card, cardScale, fit = makeGlassCard(dim, 380, 214, 40)
+		local card, cardScale, fit = makeGlassCard(dim, 380, 236, 40)
 
 		local ring = Instance.new("Frame")
 		ring.AnchorPoint = Vector2.new(0.5, 0)
@@ -700,7 +2658,7 @@ if KEY_SYSTEM or LOADING_SCREEN then
 		logo.Parent = card
 		corner(logo, 22)
 
-		mkText(card, "POU HUB", 18, Enum.Font.GothamBold, THEME.text, 96, 24)
+		mkText(card, "POU HUB  •  v" .. SCRIPT_VERSION, 18, Enum.Font.GothamBold, THEME.text, 96, 24)
 		local status = mkText(card, "Iniciando...", 12, Enum.Font.GothamMedium, THEME.sub, 124, 16)
 
 		local track = Instance.new("Frame")
@@ -723,6 +2681,7 @@ if KEY_SYSTEM or LOADING_SCREEN then
 		fillGrad.Parent = fill
 
 		local pct = mkText(card, "0%", 12, Enum.Font.GothamBold, THEME.text, 170, 16)
+		local tip = mkText(card, LOAD_TIPS[1], 11, Enum.Font.Gotham, THEME.sub, 204, 14)
 
 		local spinning = true
 		task.spawn(function()
@@ -746,8 +2705,9 @@ if KEY_SYSTEM or LOADING_SCREEN then
 			{ 1.00, "Pronto!" },
 		}
 		local progress = 0
-		for _, st in ipairs(steps) do
+		for si, st in ipairs(steps) do
 			status.Text = st[2]
+			tip.Text = LOAD_TIPS[(si % #LOAD_TIPS) + 1]
 			local from, target = progress, st[1]
 			local dur = 0.3 + math.random() * 0.25
 			local t0 = os.clock()
@@ -797,6 +2757,7 @@ local EN = {
 	["Aimbot: Seta do Mouse"] = "Aimbot: Mouse Cursor",
 	["Aimbot: Atirar Automático"] = "Aimbot: Auto Shoot",
 	["Pulo Infinito"] = "Infinite Jump",
+	["Anti-Fling"] = "Protection: Anti-Fling",
 	["Gravidade"] = "Gravity",
 	["Campo de Visão"] = "Field of View",
 	["Câmera Livre"] = "Free Camera",
@@ -835,6 +2796,18 @@ local EN = {
 	["Aimbot: Checar Parede"] = "Aimbot: Wall Check",
 	["Aimbot: Ignorar Time"] = "Aimbot: Ignore Team",
 	["Aimbot: Botão Direito"] = "Aimbot: Right Mouse Only",
+	["Hitbox Aumentada"] = "Big Hitbox",
+	["Hitbox: Mostrar"] = "Hitbox: Show",
+	["Hitbox: Ignorar Time"] = "Hitbox: Ignore Team",
+	["Marcador de Acerto"] = "Hit Marker",
+	["Fly: Controles"] = "Fly: Controls",
+	["ESP: Cor por Distância"] = "ESP: Distance Color",
+	["ESP: Setas nas Bordas"] = "ESP: Edge Arrows",
+	["Painel: Relógio e FPS"] = "Panel: Clock & FPS",
+	["Log de Ações"] = "Action Log",
+	["Início"] = "Home",
+	["Perfil"] = "Profile",
+	["Atualizações"] = "Updates",
 	["Buscar função..."] = "Search function...",
 	["Tudo OFF"] = "All OFF",
 	["Personagem"] = "Character",
@@ -847,6 +2820,20 @@ local EN = {
 	["Aura Arco-Íris"] = "Rainbow Aura",
 	["Girar"] = "Spin",
 	["Mostrar Imagem para Todos"] = "Show Image to Everyone",
+	["Objetos em Órbita"] = "Orbiting Objects",
+	["Aviso de Jogo Crackeado"] = "Cracked Game Warning",
+	["Chão Girando Inclinado"] = "Tilted Spinning Floor",
+	["Configuração da Órbita"] = "Orbit Settings",
+	["Inclinação do Chão"] = "Floor Tilt",
+	["Part Giratória"] = "Spinning Part",
+	["Configuração do Fogo"] = "Fire Settings",
+	["Tamanho (1-30)"] = "Size (1-30)",
+	["Intensidade (1-30)"] = "Intensity (1-30)",
+	["Cor (#RRGGBB)"] = "Color (#RRGGBB)",
+	["Velocidade (1-30)"] = "Speed (1-30)",
+	["Distância (3-80)"] = "Distance (3-80)",
+	["Graus (0-180)"] = "Degrees (0-180)",
+	["Aplicar"] = "Apply",
 	["Mensagem na Tela"] = "Screen Message",
 	["Digite a mensagem"] = "Type the message",
 	["Enviar"] = "Send",
@@ -900,7 +2887,7 @@ local langHooks = {}
 
 local function tr(s)
 	if lang == "en" then return EN[s] or s end
-	return s
+	return PT_NAMES[s] or s
 end
 
 local function reg(obj, key, prop)
@@ -921,7 +2908,7 @@ local function applyLanguage()
 	for _, h in ipairs(langHooks) do pcall(h) end
 end
 
--- Salvar: usa arquivo (executores com writefile) ou o servidor (PouServer.lua + DataStore)
+-- Salvar: usa arquivo (executores com writefile) ou o servidor (módulo servidor local embutido)
 local okEnv, genv = pcall(getfenv)
 if not okEnv or type(genv) ~= "table" then genv = {} end
 local wf, rf, isf = genv.writefile, genv.readfile, genv.isfile
@@ -1459,6 +3446,15 @@ end
 function Feat.colorOf(plr)
 	local lowc = Feat.lowHp and Feat.lowHp(plr)
 	if lowc then return lowc end
+	if Feat.distColor then
+		local mine = player.Character and player.Character:FindFirstChild("HumanoidRootPart")
+		local root = plr.Character and plr.Character:FindFirstChild("HumanoidRootPart")
+		if mine and root then
+			local span = math.max((Feat.distMax or 400) - 15, 1)
+			local t = math.clamp(((mine.Position - root.Position).Magnitude - 15) / span, 0, 1)
+			return Color3.fromHSV(0.38 * t, 0.85, 1) -- perto: vermelho, longe: verde
+		end
+	end
 	if Feat.useTeam and plr.Team then return plr.TeamColor.Color end
 	return Feat.espColor
 end
@@ -1476,6 +3472,14 @@ function Feat.notify()
 	for _, h in ipairs(Feat.hooks) do
 		pcall(h, n)
 	end
+end
+
+-- histórico de ações (Log de Ações)
+Feat.logs = {}
+function Feat.logAction(name, on)
+	table.insert(Feat.logs, 1, { t = os.time(), name = name, on = on })
+	if #Feat.logs > 80 then table.remove(Feat.logs) end
+	if Feat.logHook then pcall(Feat.logHook) end
 end
 
 -- Título de seção na lista
@@ -1661,6 +3665,7 @@ local function createFeature(name, cfg)
 		}):Play()
 		Feat.on[name] = on
 		cfg.onToggle(on)
+		if not restoring then Feat.logAction(name, on) end
 		persist()
 		Feat.notify()
 	end
@@ -1681,9 +3686,11 @@ local function createFeature(name, cfg)
 			local want = type(sv) == "table" and sv.on == true
 			if want ~= state then setState(want) end
 		end
-		restoreQueue[#restoreQueue + 1] = function()
-			local sv = Settings.features[key]
-			if type(sv) == "table" and sv.on == true then setState(true) end
+		if not cfg.noRestore then
+			restoreQueue[#restoreQueue + 1] = function()
+				local sv = Settings.features[key]
+				if type(sv) == "table" and sv.on == true then setState(true) end
+			end
 		end
 		return
 	end
@@ -1786,7 +3793,7 @@ local function createFeature(name, cfg)
 		local sv = Settings.features[key]
 		if type(sv) ~= "table" then return end
 		if type(sv.value) == "number" then setValue(sv.value, true) end
-		if sv.on == true then setState(true) end
+		if sv.on == true and not cfg.noRestore then setState(true) end
 	end
 end
 
@@ -1930,6 +3937,15 @@ RunService.RenderStepped:Connect(function(dt)
 	local forward = md:Dot(flatLook)
 	local right = md:Dot(flatRight)
 	local targetVel = (cam.CFrame.LookVector * forward + cam.CFrame.RightVector * right) * flySpeed
+	if Feat.flyCtl and not UserInputService:GetFocusedTextBox() then
+		local v = 0
+		if UserInputService:IsKeyDown(Enum.KeyCode.Space) then v += 1 end
+		if UserInputService:IsKeyDown(Enum.KeyCode.LeftControl) or UserInputService:IsKeyDown(Enum.KeyCode.Q) then v -= 1 end
+		if v ~= 0 then
+			targetVel += Vector3.new(0, v * flySpeed, 0)
+			if targetVel.Magnitude > flySpeed then targetVel = targetVel.Unit * flySpeed end
+		end
+	end
 
 	-- animação de voo (pose procedural)
 	local fa = Feat.flyAnim
@@ -2045,7 +4061,7 @@ end)
 
 ------------------------------------------------------------------
 -- Invisibilidade
--- Os outros jogadores veem você invisível (precisa do PouServer.lua).
+-- Os outros jogadores veem você invisível (módulo servidor local embutido).
 -- Para você, o personagem fica um pouco transparente.
 ------------------------------------------------------------------
 local INVIS_SELF = 0.99
@@ -2147,6 +4163,53 @@ createFeature("Fly", {
 		flySpeed = v
 	end,
 })
+
+-- Fly: controles extras (Space sobe, Ctrl/Q desce, roda do mouse muda a velocidade)
+do
+	local hud = Instance.new("ScreenGui")
+	hud.Name = "PouFlyHud"
+	hud.ResetOnSpawn = false
+	hud.IgnoreGuiInset = true
+	hud.DisplayOrder = 8
+	hud.Parent = player:WaitForChild("PlayerGui")
+	local lbl = Instance.new("TextLabel")
+	lbl.AnchorPoint = Vector2.new(0.5, 1)
+	lbl.Position = UDim2.new(0.5, 0, 1, -110)
+	lbl.Size = UDim2.fromOffset(220, 30)
+	lbl.BackgroundTransparency = 1
+	lbl.Text = ""
+	lbl.TextColor3 = Color3.new(1, 1, 1)
+	lbl.TextTransparency = 1
+	lbl.TextStrokeTransparency = 1
+	lbl.Font = Enum.Font.GothamBold
+	lbl.TextSize = 18
+	lbl.Parent = hud
+	local token = 0
+	local function flash(text)
+		token += 1
+		local my = token
+		lbl.Text = text
+		lbl.TextTransparency = 0
+		lbl.TextStrokeTransparency = 0.5
+		task.delay(1.1, function()
+			if token == my then
+				TweenService:Create(lbl, TweenInfo.new(0.4), { TextTransparency = 1, TextStrokeTransparency = 1 }):Play()
+			end
+		end)
+	end
+	UserInputService.InputChanged:Connect(function(input, processed)
+		if processed or not flyEnabled or not Feat.flyCtl then return end
+		if input.UserInputType == Enum.UserInputType.MouseWheel then
+			flySpeed = math.clamp(flySpeed + input.Position.Z * 8, 5, MAX_FLY)
+			flash("Fly: " .. math.floor(flySpeed))
+		end
+	end)
+	createFeature("Fly: Controles", {
+		onToggle = function(on)
+			Feat.flyCtl = on
+		end,
+	})
+end
 
 createFeature("Super Pulo", {
 	max = MAX_JUMP,
@@ -2338,6 +4401,106 @@ do
 		end,
 	})
 end
+
+------------------------------------------------------------------
+-- Anti-Fling: impede que outros jogadores te arremessem
+-- • as peças dos outros jogadores deixam de colidir com você
+-- • se sua velocidade ou giro ficar absurdo, o script zera e te devolve
+--   para o último lugar seguro
+-- (fica desligado enquanto a opção Fling estiver ligada)
+------------------------------------------------------------------
+do
+	local on = false
+	local conns = {}
+	local savedCollide = setmetatable({}, { __mode = "k" })
+	local lastSafe, lastSafeT, lastRoot = nil, 0, nil
+	local MAX_SPEED_AF, MAX_SPIN_AF, SNAP_DIST = 220, 70, 20
+
+	local function myRoot()
+		local c = player.Character
+		return c and c:FindFirstChild("HumanoidRootPart")
+	end
+
+	local function noCollide(part)
+		if part:IsA("BasePart") and part.CanCollide then
+			if savedCollide[part] == nil then savedCollide[part] = true end
+			part.CanCollide = false
+		end
+	end
+
+	local function onStepped()
+		for _, plr in ipairs(Players:GetPlayers()) do
+			local char = plr ~= player and plr.Character
+			if char then
+				for _, d in ipairs(char:GetChildren()) do
+					if d:IsA("BasePart") then
+						noCollide(d)
+					elseif d:IsA("Tool") then
+						local h = d:FindFirstChild("Handle")
+						if h then noCollide(h) end
+					end
+				end
+			end
+		end
+	end
+
+	local function onHeartbeat()
+		local root = myRoot()
+		if not root then
+			lastSafe, lastRoot = nil, nil
+			return
+		end
+		if root ~= lastRoot then
+			lastRoot, lastSafe = root, nil
+		end
+		-- o Fling do próprio Hub gira de propósito: não mexe
+		if root:FindFirstChild("PouFlingSpin") then
+			lastSafe = nil
+			return
+		end
+		local v, w = root.AssemblyLinearVelocity, root.AssemblyAngularVelocity
+		if v.Magnitude > MAX_SPEED_AF or w.Magnitude > MAX_SPIN_AF then
+			root.AssemblyLinearVelocity = Vector3.zero
+			root.AssemblyAngularVelocity = Vector3.zero
+			if lastSafe and (root.Position - lastSafe.Position).Magnitude > SNAP_DIST then
+				root.CFrame = lastSafe
+			end
+		else
+			local now = os.clock()
+			if now - lastSafeT > 0.15 then
+				lastSafe, lastSafeT = root.CFrame, now
+			end
+		end
+	end
+
+	local function stop()
+		for _, c in ipairs(conns) do
+			pcall(function() c:Disconnect() end)
+		end
+		conns = {}
+		for part, was in pairs(savedCollide) do
+			if part and part.Parent then
+				pcall(function() part.CanCollide = was end)
+			end
+		end
+		table.clear(savedCollide)
+		lastSafe, lastRoot = nil, nil
+	end
+
+	local function start()
+		stop()
+		conns[#conns + 1] = RunService.Stepped:Connect(onStepped)
+		conns[#conns + 1] = RunService.Heartbeat:Connect(onHeartbeat)
+	end
+
+	createFeature("Anti-Fling", {
+		onToggle = function(v)
+			on = v
+			if v then start() else stop() end
+		end,
+	})
+end
+
 
 ------------------------------------------------------------------
 -- Teclado: mostra W A S D e Espaço na tela (branco quando apertado)
@@ -2782,7 +4945,7 @@ createFeature("Luz Total", {
 	end,
 })
 
--- Invencível (precisa do PouServer.lua)
+-- Invencível (módulo servidor local embutido)
 local godEnabled = false
 local godRemote = nil
 task.spawn(function()
@@ -3663,7 +5826,7 @@ do
 	end
 
 	-- clique/tiro (executor: mouse1click; senão Tool:Activate; senão input virtual)
-	local function fireShot()
+	local function rawFire()
 		local fn = genv.mouse1click or (getgenv and getgenv().mouse1click)
 		if type(fn) == "function" then
 			pcall(fn)
@@ -3681,6 +5844,11 @@ do
 			vim:SendMouseButtonEvent(m.X, m.Y, 0, true, game, 0)
 			vim:SendMouseButtonEvent(m.X, m.Y, 0, false, game, 0)
 		end)
+	end
+
+	local function fireShot()
+		rawFire()
+		if Feat.onShot then Feat.onShot() end
 	end
 
 	-- gira a câmera para o alvo ficar embaixo da setinha do mouse
@@ -3898,85 +6066,346 @@ do
 		end,
 	})
 
-	-- linha fina animada mostrando a direção do tiro
+	-- Hitbox: aumenta a caixa (HumanoidRootPart) de todos os outros jogadores
+	-- Só muda no SEU cliente. Tamanho em studs. Desligar devolve tudo ao normal.
 	do
-		local lineOn = false
+		local hbOn, hbSize, hbShow, hbTeam = false, 8, false, false
+		local DEFAULT_HB = 8
+		local orig = setmetatable({}, { __mode = "k" }) -- [parte] = valores originais
 
-		local function shotLine()
-			local cam = workspace.CurrentCamera
-			local char = player.Character
-			if not cam or not char then return end
-
-			local origin
-			local tool = char:FindFirstChildOfClass("Tool")
-			local handle = tool and tool:FindFirstChild("Handle")
-			if handle and handle:IsA("BasePart") then
-				origin = handle.Position
-			else
-				local head = char:FindFirstChild("Head")
-				origin = head and head.Position or cam.CFrame.Position
+		local function restoreAll()
+			for part, o in pairs(orig) do
+				if part and part.Parent then
+					pcall(function()
+						part.Size = o.Size
+						part.Transparency = o.Transparency
+						part.CanCollide = o.CanCollide
+					end)
+				end
+				orig[part] = nil
 			end
+		end
 
-			local mp = UserInputService:GetMouseLocation()
-			local ray = cam:ViewportPointToRay(mp.X, mp.Y)
+		local function restorePlayer(plr)
+			local root = plr.Character and plr.Character:FindFirstChild("HumanoidRootPart")
+			local o = root and orig[root]
+			if o then
+				pcall(function()
+					root.Size = o.Size
+					root.Transparency = o.Transparency
+					root.CanCollide = o.CanCollide
+				end)
+				orig[root] = nil
+			end
+		end
+
+		local function expand(plr)
+			local char = plr.Character
+			local root = char and char:FindFirstChild("HumanoidRootPart")
+			local hum = char and char:FindFirstChildOfClass("Humanoid")
+			if not root or not hum or hum.Health <= 0 then return end
+			if not orig[root] then
+				orig[root] = { Size = root.Size, Transparency = root.Transparency, CanCollide = root.CanCollide }
+			end
+			local s = Vector3.new(hbSize, hbSize, hbSize)
+			if root.Size ~= s then root.Size = s end
+			local t = hbShow and 0.75 or orig[root].Transparency
+			if root.Transparency ~= t then root.Transparency = t end
+			if root.CanCollide then root.CanCollide = false end
+		end
+
+		local acc = 0
+		RunService.Heartbeat:Connect(function(dt)
+			if not hbOn then return end
+			acc += dt
+			if acc < 0.2 then return end
+			acc = 0
+			for _, plr in ipairs(Players:GetPlayers()) do
+				if plr ~= player then
+					if hbTeam and Feat.isMate(plr) then
+						restorePlayer(plr)
+					else
+						pcall(expand, plr)
+					end
+				end
+			end
+		end)
+
+		createFeature("Hitbox Aumentada", {
+			min = 2,
+			max = 40,
+			initial = DEFAULT_HB,
+			onToggle = function(on)
+				hbOn = on
+				if not on then restoreAll() end
+			end,
+			onChange = function(v)
+				hbSize = v
+			end,
+		})
+		createFeature("Hitbox: Mostrar", {
+			onToggle = function(on)
+				hbShow = on
+				if not on then
+					for part, o in pairs(orig) do
+						if part.Parent then part.Transparency = o.Transparency end
+					end
+				end
+			end,
+		})
+		createFeature("Hitbox: Ignorar Time", {
+			onToggle = function(on)
+				hbTeam = on
+			end,
+		})
+	end
+
+	-- linha do tiro (azul) + marcador de acerto: só aparecem quando o tiro realmente sai
+	do
+		local lineOn, hitOn = false, false
+		local SHOT_COLOR = Color3.fromRGB(40, 140, 255)
+		local THICK = 0.14   -- espessura da linha (studs)
+		local LIFE = 3.2     -- segundos que a linha fica na tela
+		local lastRemote, lastClick = 0, 0
+		local hooked, hookOK = false, false
+
+		-- detecta o envio do tiro ao servidor (FireServer/InvokeServer feitos pelo jogo)
+		local function installHook()
+			if hooked then return end
+			hooked = true
+			pcall(function()
+				local hm, gnm, cc = genv.hookmetamethod, genv.getnamecallmethod, genv.checkcaller
+				if type(hm) ~= "function" or type(gnm) ~= "function" then return end
+				local wrap = genv.newcclosure or function(f) return f end
+				local old
+				old = hm(game, "__namecall", wrap(function(self, ...)
+					if lineOn or hitOn then
+						local m = gnm()
+						if (m == "FireServer" or m == "InvokeServer") and not (cc and cc()) then
+							lastRemote = os.clock()
+						end
+					end
+					return old(self, ...)
+				end))
+				hookOK = true
+			end)
+		end
+
+		-- raio que ignora peças invisíveis/sem colisão, mas sempre acerta personagens
+		local function castVisible(from, vec, ignore)
 			local params = RaycastParams.new()
 			params.FilterType = Enum.RaycastFilterType.Exclude
-			params.FilterDescendantsInstances = { char, cam }
-			local res = workspace:Raycast(ray.Origin, ray.Direction * 1000, params)
-			local goal = res and res.Position or (ray.Origin + ray.Direction * 1000)
+			params.IgnoreWater = true
+			for _ = 1, 10 do
+				params.FilterDescendantsInstances = ignore
+				local res = workspace:Raycast(from, vec, params)
+				if not res then return nil end
+				local inst = res.Instance
+				local model = inst:FindFirstAncestorOfClass("Model")
+				local isChar = model ~= nil and model:FindFirstChildOfClass("Humanoid") ~= nil
+				if isChar or (inst.Transparency < 0.9 and inst.CanCollide) then
+					return res
+				end
+				table.insert(ignore, inst)
+			end
+			return nil
+		end
 
+		-- de onde o tiro sai: ponta da arma (muzzle) > Handle > cabeça
+		local function muzzlePos(char, cam)
+			local tool = char:FindFirstChildOfClass("Tool")
+			if tool then
+				for _, d in ipairs(tool:GetDescendants()) do
+					local n = string.lower(d.Name)
+					if n:find("muzzle") or n:find("firepoint") or n:find("fire_point") or n:find("barrel") then
+						if d:IsA("Attachment") then return d.WorldPosition end
+						if d:IsA("BasePart") then return d.Position end
+					end
+				end
+				local handle = tool:FindFirstChild("Handle")
+				if handle and handle:IsA("BasePart") then return handle.Position end
+			end
+			local head = char:FindFirstChild("Head")
+			return head and head.Position or cam.CFrame.Position
+		end
+
+		-- ponto exato onde o tiro vai bater (mira -> mundo -> da arma até o ponto)
+		local function aimGoal(cam, char, origin)
+			local mp = UserInputService:GetMouseLocation()
+			local ray = cam:ViewportPointToRay(mp.X, mp.Y)
+			local far = ray.Origin + ray.Direction * 2000
+			local r1 = castVisible(ray.Origin, ray.Direction * 2000, { char, cam })
+			local goal = r1 and r1.Position or far
+			local r2 = castVisible(origin, (goal - origin) * 1.002, { char, cam })
+			if r2 then
+				return r2.Position, true, r2.Instance
+			end
+			return goal, r1 ~= nil, r1 and r1.Instance or nil
+		end
+
+		local function drawLine(origin, goal, hit)
+			local cam = workspace.CurrentCamera
 			local total = (goal - origin).Magnitude
-			if total < 1 then return end
-			local dir = (goal - origin).Unit
+			if not cam or total < 1 then return end
 
-			local line = Instance.new("Part")
-			line.Name = "PouShotLine"
-			line.Anchored = true
-			line.CanCollide = false
-			line.CanQuery = false
-			line.CanTouch = false
-			line.CastShadow = false
-			line.Material = Enum.Material.Neon
-			line.Color = Color3.new(1, 1, 1)
-			line.Size = Vector3.new(0.04, 0.04, 0.05)
-			line.Parent = cam
+			local function mk(size, transp, ball)
+				local p = Instance.new("Part")
+				p.Name = "PouShotLine"
+				p.Anchored = true
+				p.CanCollide = false
+				p.CanQuery = false
+				p.CanTouch = false
+				p.CastShadow = false
+				p.Material = Enum.Material.Neon
+				p.Color = SHOT_COLOR
+				if ball then p.Shape = Enum.PartType.Ball end
+				p.Size = size
+				p.Transparency = transp
+				p.Parent = cam
+				return p
+			end
+			local core = mk(Vector3.new(THICK, THICK, 0.05), 0)
+			local glow = mk(Vector3.new(THICK * 2.6, THICK * 2.6, 0.05), 0.75)
+			local dot = mk(Vector3.new(0.5, 0.5, 0.5), 1, true)
+			dot.Position = goal
 
 			local t0 = os.clock()
 			local c
 			c = RunService.RenderStepped:Connect(function()
 				local e = os.clock() - t0
-				-- a ponta voa até o alvo; a cauda vem atrás e a linha some
-				local head = total * math.clamp(1 - (1 - math.min(e / 0.12, 1)) ^ 2, 0, 1)
-				local tail = total * math.clamp((e - 0.08) / 0.3, 0, 1)
-				local len = head - tail
-				if len < 0.05 or e > 0.7 then
+				if e >= LIFE or not core.Parent then
 					c:Disconnect()
-					line:Destroy()
+					core:Destroy()
+					glow:Destroy()
+					dot:Destroy()
 					return
 				end
-				line.Size = Vector3.new(0.04, 0.04, len)
-				line.CFrame = CFrame.lookAt(origin, origin + dir) * CFrame.new(0, 0, -(tail + len / 2))
-				line.Transparency = math.clamp((e - 0.1) / 0.5, 0, 0.9)
+				local fly = math.clamp(e / 0.1, 0, 1)
+				local len = math.max(total * (1 - (1 - fly) ^ 2), 0.05)
+				local fade = math.clamp((e - 0.4) / (LIFE - 0.4), 0, 1)
+				local th = THICK * (1 - 0.5 * fade)
+				local cf = CFrame.lookAt(origin, goal) * CFrame.new(0, 0, -len / 2)
+				core.Size = Vector3.new(th, th, len)
+				core.CFrame = cf
+				core.Transparency = 0.05 + 0.95 * fade
+				glow.Size = Vector3.new(th * 2.6, th * 2.6, len)
+				glow.CFrame = cf
+				glow.Transparency = 0.75 + 0.25 * fade
+				if hit and fly >= 1 then
+					dot.Transparency = 0.1 + 0.9 * fade
+				end
 			end)
 		end
 
+		-- marcador de acerto: um X azul (vermelho se matou) no ponto da mira
+		local hg = Instance.new("ScreenGui")
+		hg.Name = "PouHitMarker"
+		hg.ResetOnSpawn = false
+		hg.IgnoreGuiInset = true
+		hg.DisplayOrder = 30
+		hg.Parent = player:WaitForChild("PlayerGui")
+
+		local function showHit(pos, kill)
+			local col = kill and Color3.fromRGB(255, 70, 70) or SHOT_COLOR
+			local holder = Instance.new("Frame")
+			holder.Size = UDim2.fromOffset(0, 0)
+			holder.Position = UDim2.fromOffset(pos.X, pos.Y)
+			holder.BackgroundTransparency = 1
+			holder.Parent = hg
+			local sc = Instance.new("UIScale")
+			sc.Scale = kill and 2 or 1.6
+			sc.Parent = holder
+			local bars = {}
+			for _, s in ipairs({ { -1, -1 }, { 1, -1 }, { -1, 1 }, { 1, 1 } }) do
+				local b = Instance.new("Frame")
+				b.AnchorPoint = Vector2.new(0.5, 0.5)
+				b.Position = UDim2.fromOffset(s[1] * 9, s[2] * 9)
+				b.Size = UDim2.fromOffset(3, 11)
+				b.Rotation = (s[1] * s[2] > 0) and -45 or 45
+				b.BackgroundColor3 = col
+				b.BorderSizePixel = 0
+				b.Parent = holder
+				corner(b, 2)
+				bars[#bars + 1] = b
+			end
+			TweenService:Create(sc, TweenInfo.new(0.14, Enum.EasingStyle.Back, Enum.EasingDirection.Out), { Scale = 1 }):Play()
+			task.delay(0.3, function()
+				for _, b in ipairs(bars) do
+					TweenService:Create(b, TweenInfo.new(0.35), { BackgroundTransparency = 1 }):Play()
+				end
+				task.wait(0.4)
+				holder:Destroy()
+			end)
+		end
+
+		-- o tiro saiu de verdade?
+		--  * com hook (executor): o jogo precisa ter mandado o tiro ao servidor logo depois do clique
+		--  * sem hook: precisa ter arma na mão e ela não pode estar bloqueada
+		local function shotLeft(clickT)
+			local char = player.Character
+			local hum = char and char:FindFirstChildOfClass("Humanoid")
+			if not hum or hum.Health <= 0 then return false end
+			if hookOK then
+				task.wait(0.15)
+				return lastRemote >= clickT
+			end
+			local tool = char:FindFirstChildOfClass("Tool")
+			return tool ~= nil and tool.Enabled
+		end
+
+		local function onShot()
+			if not (lineOn or hitOn) then return end
+			local now = os.clock()
+			if now - lastClick < 0.1 then return end
+			lastClick = now
+			local cam = workspace.CurrentCamera
+			local char = player.Character
+			if not cam or not char then return end
+			-- a direção é travada na hora do clique (precisão)
+			local origin = muzzlePos(char, cam)
+			local goal, hit, inst = aimGoal(cam, char, origin)
+			local mp = UserInputService:GetMouseLocation()
+			local model = inst and inst:FindFirstAncestorOfClass("Model")
+			local tHum = model and model:FindFirstChildOfClass("Humanoid")
+			local pre = tHum and tHum.Health
+			task.spawn(function()
+				if not shotLeft(now) then return end
+				if lineOn then pcall(drawLine, origin, goal, hit) end
+				-- acerto confirmado = a vida do alvo realmente caiu
+				if hitOn and tHum and pre then
+					task.wait(hookOK and 0.2 or 0.3)
+					if tHum.Health < pre then
+						pcall(showHit, mp, tHum.Health <= 0)
+					end
+				end
+			end)
+		end
+		Feat.onShot = onShot
+
 		UserInputService.InputBegan:Connect(function(input, processed)
-			if processed or not lineOn or not aimOn then return end
+			if processed or not (lineOn or hitOn) then return end
 			if input.UserInputType == Enum.UserInputType.MouseButton1 then
-				pcall(shotLine)
+				onShot()
 			end
 		end)
 
 		createFeature("Aimbot: Linha do Tiro", {
 			onToggle = function(on)
 				lineOn = on
+				if on then installHook() end
+			end,
+		})
+		createFeature("Marcador de Acerto", {
+			onToggle = function(on)
+				hitOn = on
+				if on then installHook() end
 			end,
 		})
 	end
 end
 
 ------------------------------------------------------------------
--- Camisa no céu (precisa do PouServer.lua)
+-- Camisa no céu (módulo servidor local embutido)
 ------------------------------------------------------------------
 local shirtEnabled = false
 local shirtRemote = nil
@@ -4106,7 +6535,7 @@ do
 end
 
 ------------------------------------------------------------------
--- Fantasmas na Cabeça (precisa do PouServer.lua para todos verem)
+-- Fantasmas na Cabeça (módulo servidor local embutido)
 -- Imagens pequenas aparecem atrás da cabeça, ficam no mundo (então
 -- ficam para trás quando o jogador anda), flutuam para cima e somem.
 -- Quem liga a opção ganha o atributo "PouGhosts" (replicado pelo servidor)
@@ -4132,9 +6561,9 @@ do
 
 	-- Fantasmas saindo do chão do mapa (iguais aos da cabeça): nascem no chão e no topo
 	-- dos objetos ao redor da câmera, sobem e somem. Funciona enquanto alguém estiver com a opção ligada.
-	local GROUND_RADIUS = 300  -- até onde cobre o chão ao redor da câmera, em studs
-	local GROUND_PER_ROUND = 12 -- quantos nascem por rodada (mais = mais fantasmas)
-	local GROUND_MAX = 400     -- limite de fantasmas do chão ao mesmo tempo
+	local GROUND_RADIUS = 110  -- até onde cobre o chão ao redor de cada jogador com a opção ligada, em studs
+	local GROUND_PER_ROUND = 28 -- quantos nascem por rodada (mais = mais fantasmas)
+	local GROUND_MAX = 700     -- limite de fantasmas do chão ao mesmo tempo
 	local groundList = {}      -- [peça] = true
 	local groundCount = 0
 	local groundParams = RaycastParams.new()
@@ -4176,12 +6605,6 @@ do
 		local angle = ghostRng:NextNumber(0, math.pi * 2)
 		local dist = math.sqrt(ghostRng:NextNumber()) * GROUND_RADIUS
 		local origin = camPos + Vector3.new(math.cos(angle) * dist, 40, math.sin(angle) * dist)
-
-		local ignore = { ghostFolder }
-		for _, p in ipairs(Players:GetPlayers()) do
-			if p.Character then table.insert(ignore, p.Character) end
-		end
-		groundParams.FilterDescendantsInstances = ignore
 
 		local hit = workspace:Raycast(origin, Vector3.new(0, -300, 0), groundParams)
 		if not hit then return end
@@ -4384,9 +6807,28 @@ do
 		end
 		local cam = workspace.CurrentCamera
 		if not cam then return end
-		for _ = 1, GROUND_PER_ROUND do
+
+		-- o chão enche em volta de cada jogador com a opção ligada (igual aos da cabeça)
+		local centers = {}
+		for _, plr in ipairs(Players:GetPlayers()) do
+			if plr:GetAttribute("PouGhosts") == true and (plr ~= player or INCLUDE_SELF) then
+				local r = plr.Character and plr.Character:FindFirstChild("HumanoidRootPart")
+				if r and (r.Position - cam.CFrame.Position).Magnitude <= GROUND_RADIUS + 150 then
+					centers[#centers + 1] = r.Position
+				end
+			end
+		end
+		if #centers == 0 then centers[1] = cam.CFrame.Position end
+
+		local ignore = { ghostFolder }
+		for _, p in ipairs(Players:GetPlayers()) do
+			if p.Character then table.insert(ignore, p.Character) end
+		end
+		groundParams.FilterDescendantsInstances = ignore
+
+		for i = 1, GROUND_PER_ROUND do
 			if groundCount >= GROUND_MAX then break end
-			spawnGroundGhost(cam.CFrame.Position)
+			spawnGroundGhost(centers[(i - 1) % #centers + 1])
 		end
 	end)
 
@@ -4410,7 +6852,7 @@ do
 end
 
 ------------------------------------------------------------------
--- Pele Preta em Chamas (precisa do PouServer.lua)
+-- Pele Preta em Chamas (módulo servidor local embutido)
 -- Deixa seu personagem todo preto e pegando fogo, para todos verem.
 ------------------------------------------------------------------
 do
@@ -4485,9 +6927,9 @@ do
 	-- Mostrar Imagem: aperta o botão, a imagem aparece e some depois de alguns segundos
 	local IMAGE_ID = 8425069728
 	local SHOW_TIME = 1.5 -- segundos na tela
-	-- Fit = mostra a imagem inteira, sem cortar nada, no tamanho certo da tela
-	-- (Crop = enche a tela cortando as bordas | Stretch = estica para encher)
-	local IMAGE_SCALE = Enum.ScaleType.Fit
+	-- Crop = enche a tela toda, cortando só o que passar das bordas (sem faixas pretas)
+	-- (Fit = mostra a imagem inteira, pode sobrar borda | Stretch = estica para encher)
+	local IMAGE_SCALE = Enum.ScaleType.Crop
 
 	local imgGui = Instance.new("ScreenGui")
 	imgGui.Name = "PouImage"
@@ -4632,7 +7074,7 @@ do
 		return b
 	end
 
-	-- envia pedidos ao servidor (PouServer.lua) sem travar se ele ainda não carregou
+	-- envia pedidos ao servidor (módulo servidor local embutido) sem travar se ele ainda não carregou
 	local function fireRemote(remoteName, ...)
 		local args = table.pack(...)
 		task.spawn(function()
@@ -4666,41 +7108,116 @@ do
 	msgGui.DisplayOrder = 41
 	msgGui.Parent = player:WaitForChild("PlayerGui")
 
-	local MSG_TIME = 4 -- segundos na tela
+	local MSG_TIME = 5 -- segundos na tela
 	local currentMsg = nil
-	local function showMessage(text)
+	local function showMessage(text, sender)
 		if type(text) ~= "string" or text == "" then return end
-		if currentMsg then currentMsg:Destroy() end
+		if currentMsg then currentMsg:Destroy() currentMsg = nil end
 
-		local lbl = Instance.new("TextLabel")
-		lbl.AnchorPoint = Vector2.new(0.5, 0.5)
-		lbl.Position = UDim2.fromScale(0.5, 0.3)
-		lbl.Size = UDim2.fromScale(0.8, 0.22)
-		lbl.BackgroundTransparency = 1
-		lbl.Active = false
-		lbl.Text = text
-		lbl.TextColor3 = Color3.new(1, 1, 1)
-		lbl.TextStrokeColor3 = Color3.new(0, 0, 0)
-		lbl.TextStrokeTransparency = 1
-		lbl.TextTransparency = 1
-		lbl.Font = Enum.Font.GothamBlack
-		lbl.TextScaled = true
-		lbl.TextWrapped = true
-		lbl.Parent = msgGui
-		local limit = Instance.new("UITextSizeConstraint")
-		limit.MaxTextSize = 80
-		limit.MinTextSize = 14
-		limit.Parent = lbl
-		currentMsg = lbl
+		-- cartão que desce do topo, com nome de quem enviou, texto e barra de tempo
+		local card = Instance.new("CanvasGroup")
+		card.AnchorPoint = Vector2.new(0.5, 0)
+		card.Position = UDim2.new(0.5, 0, 0, -160)
+		card.Size = UDim2.new(0.7, 0, 0, 0)
+		card.AutomaticSize = Enum.AutomaticSize.Y
+		card.BackgroundColor3 = THEME.bg
+		card.BackgroundTransparency = 0.04
+		card.BorderSizePixel = 0
+		card.GroupTransparency = 1
+		card.Active = false
+		card.Parent = msgGui
+		corner(card, 18)
+		stroke(card, THEME.accent, 2)
 
-		TweenService:Create(lbl, TweenInfo.new(0.2), { TextTransparency = 0, TextStrokeTransparency = 0 }):Play()
+		local sizeLimit = Instance.new("UISizeConstraint")
+		sizeLimit.MinSize = Vector2.new(260, 0)
+		sizeLimit.MaxSize = Vector2.new(640, math.huge)
+		sizeLimit.Parent = card
+
+		local grad = Instance.new("UIGradient")
+		grad.Color = ColorSequence.new(THEME.card, THEME.bg)
+		grad.Rotation = 90
+		grad.Parent = card
+
+		local pad = Instance.new("UIPadding")
+		pad.PaddingTop = UDim.new(0, 14)
+		pad.PaddingBottom = UDim.new(0, 14)
+		pad.PaddingLeft = UDim.new(0, 18)
+		pad.PaddingRight = UDim.new(0, 18)
+		pad.Parent = card
+
+		local list = Instance.new("UIListLayout")
+		list.Padding = UDim.new(0, 8)
+		list.SortOrder = Enum.SortOrder.LayoutOrder
+		list.HorizontalAlignment = Enum.HorizontalAlignment.Center
+		list.Parent = card
+
+		local header = Instance.new("TextLabel")
+		header.LayoutOrder = 1
+		header.Size = UDim2.new(1, 0, 0, 14)
+		header.BackgroundTransparency = 1
+		header.Text = string.upper((type(sender) == "string" and sender ~= "") and sender or tr("Mensagem na Tela"))
+		header.TextColor3 = THEME.accent
+		header.Font = Enum.Font.GothamBold
+		header.TextSize = 12
+		header.TextTruncate = Enum.TextTruncate.AtEnd
+		header.Parent = card
+
+		local dash = Instance.new("Frame")
+		dash.LayoutOrder = 2
+		dash.Size = UDim2.fromOffset(36, 3)
+		dash.BackgroundColor3 = THEME.accent
+		dash.BorderSizePixel = 0
+		dash.Parent = card
+		corner(dash, 2)
+
+		local body = Instance.new("TextLabel")
+		body.LayoutOrder = 3
+		body.Size = UDim2.new(1, 0, 0, 0)
+		body.AutomaticSize = Enum.AutomaticSize.Y
+		body.BackgroundTransparency = 1
+		body.Text = text
+		body.TextColor3 = THEME.text
+		body.Font = Enum.Font.GothamBold
+		body.TextSize = 26
+		body.TextWrapped = true
+		body.TextXAlignment = Enum.TextXAlignment.Center
+		body.Parent = card
+
+		local barBg = Instance.new("Frame")
+		barBg.LayoutOrder = 4
+		barBg.Size = UDim2.new(1, 0, 0, 4)
+		barBg.BackgroundColor3 = THEME.off
+		barBg.BorderSizePixel = 0
+		barBg.Parent = card
+		corner(barBg, 2)
+		local barFill = Instance.new("Frame")
+		barFill.Size = UDim2.fromScale(1, 1)
+		barFill.BackgroundColor3 = THEME.accent
+		barFill.BorderSizePixel = 0
+		barFill.Parent = barBg
+		corner(barFill, 2)
+
+		currentMsg = card
+
+		TweenService:Create(card, TweenInfo.new(0.45, Enum.EasingStyle.Back, Enum.EasingDirection.Out), {
+			Position = UDim2.new(0.5, 0, 0, 90),
+			GroupTransparency = 0,
+		}):Play()
+		TweenService:Create(barFill, TweenInfo.new(MSG_TIME, Enum.EasingStyle.Linear), {
+			Size = UDim2.fromScale(0, 1),
+		}):Play()
+
 		task.delay(MSG_TIME, function()
-			if currentMsg ~= lbl then return end
-			local out = TweenService:Create(lbl, TweenInfo.new(0.3), { TextTransparency = 1, TextStrokeTransparency = 1 })
+			if currentMsg ~= card then return end
+			local out = TweenService:Create(card, TweenInfo.new(0.35, Enum.EasingStyle.Quad, Enum.EasingDirection.In), {
+				Position = UDim2.new(0.5, 0, 0, -160),
+				GroupTransparency = 1,
+			})
 			out:Play()
 			out.Completed:Wait()
-			if currentMsg == lbl then currentMsg = nil end
-			lbl:Destroy()
+			if currentMsg == card then currentMsg = nil end
+			card:Destroy()
 		end)
 	end
 
@@ -4821,6 +7338,332 @@ do
 			if hum and hum.AutoRotate then hum.AutoRotate = false end -- depois de renascer
 			root.CFrame = root.CFrame * CFrame.Angles(0, spinSpeed * 0.5 * dt, 0)
 		end)
+	end
+
+	----------------------------------------------------------------
+	-- Objetos em Órbita, Aviso de Jogo Crackeado e Chão Girando Inclinado
+	-- (precisam do PouServer.lua)
+	----------------------------------------------------------------
+	do
+		-- Quem encosta nos objetos em órbita é arremessado: o servidor manda a velocidade
+		task.spawn(function()
+			local r = ReplicatedStorage:WaitForChild("PouFling", 15)
+			if not r then return end
+			r.OnClientEvent:Connect(function(vel)
+				if typeof(vel) ~= "Vector3" or vel.Magnitude ~= vel.Magnitude then return end
+				if vel.Magnitude > 400 then vel = vel.Unit * 400 end
+				local root = getRootPart()
+				if root then root.AssemblyLinearVelocity = vel end
+			end)
+		end)
+
+		local orbitSpeed, orbitDist = 5, 9
+		task.spawn(function()
+			local r = ReplicatedStorage:WaitForChild("PouOrbitInfo", 15)
+			if not r then return end
+			r.OnClientEvent:Connect(function(n)
+				if typeof(n) ~= "number" then return end
+				showMessage(n > 0 and ("Objetos em órbita: " .. n) or "Nenhum objeto encontrado para girar", "Órbita")
+			end)
+		end)
+		createFeature("Objetos em Órbita", {
+			noRestore = true, -- não liga sozinho ao entrar no jogo
+			onToggle = function(on)
+				fireRemote("PouOrbitCfg", orbitSpeed, orbitDist) -- garante a configuração antes de ligar
+				fireRemote("PouOrbit", on)
+			end,
+		})
+
+		-- velocidade e distância da órbita (valem na hora, mesmo com a órbita ligada)
+		do
+			local card = newCard(124, "Configuração da Órbita")
+			newLabel(card, "Configuração da Órbita", UDim2.new(1, -28, 0, 36))
+			local speedBox = newBox(card, "Velocidade (1-30)", UDim2.fromOffset(14, 42), UDim2.new(1, -110, 0, 30), tostring(orbitSpeed))
+			local distBox = newBox(card, "Distância (3-80)", UDim2.fromOffset(14, 80), UDim2.new(1, -110, 0, 30), tostring(orbitDist))
+			local apply = newButton(card, "Aplicar", UDim2.new(1, -88, 0, 42), UDim2.fromOffset(74, 68))
+			local function applyOrbit()
+				orbitSpeed = math.clamp(tonumber(speedBox.Text) or orbitSpeed, 1, 30)
+				orbitDist = math.clamp(tonumber(distBox.Text) or orbitDist, 3, 80)
+				speedBox.Text = tostring(orbitSpeed)
+				distBox.Text = tostring(orbitDist)
+				fireRemote("PouOrbitCfg", orbitSpeed, orbitDist)
+			end
+			apply.MouseButton1Click:Connect(applyOrbit)
+			speedBox.FocusLost:Connect(applyOrbit)
+			distBox.FocusLost:Connect(applyOrbit)
+		end
+
+		-- Chão do mapa girando, inclinado 75° (a velocidade vai no slider)
+		local floorOn, floorSpeed, floorTilt, floorQueued = false, 10, 75, false
+		local function sendFloor()
+			if floorQueued then return end
+			floorQueued = true
+			task.delay(0.25, function() -- junta vários movimentos do slider em um só pedido
+				floorQueued = false
+				fireRemote("PouFloorSpin", floorOn, floorSpeed, floorTilt)
+			end)
+		end
+		createFeature("Chão Girando Inclinado", {
+			max = 30,
+			initial = floorSpeed,
+			noRestore = true,
+			onToggle = function(on)
+				floorOn = on
+				sendFloor()
+			end,
+			onChange = function(v)
+				floorSpeed = v
+				if floorOn then sendFloor() end
+			end,
+		})
+
+		-- inclinação do chão em graus (vale na hora, mesmo com o chão girando)
+		do
+			local card = newCard(84, "Inclinação do Chão")
+			newLabel(card, "Inclinação do Chão", UDim2.new(1, -28, 0, 36))
+			local tiltBox = newBox(card, "Graus (0-180)", UDim2.fromOffset(14, 42), UDim2.new(1, -110, 0, 30), tostring(floorTilt))
+			local apply = newButton(card, "Aplicar", UDim2.new(1, -88, 0, 42), UDim2.fromOffset(74, 30))
+			local function applyTilt()
+				floorTilt = math.clamp(tonumber(tiltBox.Text) or floorTilt, 0, 180)
+				tiltBox.Text = tostring(floorTilt)
+				if floorOn then sendFloor() end
+			end
+			apply.MouseButton1Click:Connect(applyTilt)
+			tiltBox.FocusLost:Connect(applyTilt)
+		end
+
+		-- Aviso "O seu jogo foi crackeado" em hebraico, no meio da tela, pequeno,
+		-- com a tela cinza transparente. Fica na tela até a opção ser desligada.
+		local crackGui = Instance.new("ScreenGui")
+		crackGui.Name = "PouCrack"
+		crackGui.ResetOnSpawn = false
+		crackGui.IgnoreGuiInset = true
+		crackGui.DisplayOrder = 60
+		crackGui.Parent = player:WaitForChild("PlayerGui")
+
+		-- "המשחק שלך נפרץ" (escrito em códigos para não depender da codificação do arquivo)
+		local CRACK_TEXT = "\u{05D4}\u{05DE}\u{05E9}\u{05D7}\u{05E7} \u{05E9}\u{05DC}\u{05DA} \u{05E0}\u{05E4}\u{05E8}\u{05E5}"
+		local CRACK_GRAY = Color3.fromRGB(70, 70, 70)
+		local CRACK_DIM = 0.45 -- transparência do cinza (maior = mais transparente)
+		local crackDim = nil
+
+		-- on = true: aparece e FICA na tela; on = false: some
+		local function setCrack(on)
+			if on == true then
+				if crackDim and crackDim.Parent then return end
+				local dim = Instance.new("Frame")
+				dim.Name = "CrackDim"
+				dim.Size = UDim2.fromScale(1, 1)
+				dim.BackgroundColor3 = CRACK_GRAY
+				dim.BackgroundTransparency = 1
+				dim.BorderSizePixel = 0
+				dim.Active = false
+				dim.Parent = crackGui
+				crackDim = dim
+
+				local lbl = Instance.new("TextLabel")
+				lbl.Name = "CrackText"
+				lbl.AnchorPoint = Vector2.new(0.5, 0.5)
+				lbl.Position = UDim2.fromScale(0.5, 0.5)
+				lbl.Size = UDim2.fromScale(0.5, 0.09)
+				lbl.BackgroundTransparency = 1
+				lbl.Active = false
+				lbl.Text = CRACK_TEXT
+				lbl.TextColor3 = Color3.new(1, 1, 1)
+				lbl.TextStrokeColor3 = Color3.new(0, 0, 0)
+				lbl.TextStrokeTransparency = 0.5
+				lbl.TextTransparency = 1
+				lbl.Font = Enum.Font.ArimoBold -- fonte com letras hebraicas
+				lbl.TextScaled = true
+				lbl.TextWrapped = true
+				lbl.Parent = dim
+				local limit = Instance.new("UITextSizeConstraint")
+				limit.MaxTextSize = 34 -- pequeno
+				limit.MinTextSize = 14
+				limit.Parent = lbl
+
+				TweenService:Create(dim, TweenInfo.new(0.25), { BackgroundTransparency = CRACK_DIM }):Play()
+				TweenService:Create(lbl, TweenInfo.new(0.25), { TextTransparency = 0 }):Play()
+			else
+				local dim = crackDim
+				crackDim = nil
+				if not dim or not dim.Parent then return end
+				local lbl = dim:FindFirstChild("CrackText")
+				TweenService:Create(dim, TweenInfo.new(0.3), { BackgroundTransparency = 1 }):Play()
+				if lbl then
+					TweenService:Create(lbl, TweenInfo.new(0.3), { TextTransparency = 1, TextStrokeTransparency = 1 }):Play()
+				end
+				task.delay(0.35, function()
+					if dim ~= crackDim then dim:Destroy() end
+				end)
+			end
+		end
+
+		task.spawn(function()
+			local r = ReplicatedStorage:WaitForChild("PouCrackShow", 15)
+			if r then r.OnClientEvent:Connect(setCrack) end
+		end)
+
+		-- configuração do fogo da Camisa no Céu (tamanho, intensidade e cor; vale na hora)
+		do
+			local card = newCard(160, "Configuração do Fogo")
+			newLabel(card, "Configuração do Fogo", UDim2.new(1, -28, 0, 36))
+			local sizeBox = newBox(card, "Tamanho (1-30)", UDim2.fromOffset(14, 42), UDim2.new(1, -110, 0, 30), "30")
+			local heatBox = newBox(card, "Intensidade (1-30)", UDim2.fromOffset(14, 80), UDim2.new(1, -110, 0, 30), "25")
+			local colorBox = newBox(card, "Cor (#RRGGBB)", UDim2.fromOffset(14, 118), UDim2.new(1, -110, 0, 30), "#FF1E1E")
+			local apply = newButton(card, "Aplicar", UDim2.new(1, -88, 0, 42), UDim2.fromOffset(74, 106))
+			local function applyFire()
+				local size = math.clamp(tonumber(sizeBox.Text) or 30, 1, 30)
+				local heat = math.clamp(tonumber(heatBox.Text) or 25, 1, 30)
+				sizeBox.Text, heatBox.Text = tostring(size), tostring(heat)
+				local hex = string.match(colorBox.Text, "^%s*#?(%x%x%x%x%x%x)%s*$")
+				if hex then
+					fireRemote("PouFireCfg", size, heat,
+						tonumber(string.sub(hex, 1, 2), 16),
+						tonumber(string.sub(hex, 3, 4), 16),
+						tonumber(string.sub(hex, 5, 6), 16))
+				else
+					fireRemote("PouFireCfg", size, heat) -- cor inválida: mantém a atual
+					colorBox.Text = "#FF1E1E"
+				end
+			end
+			apply.MouseButton1Click:Connect(applyFire)
+			for _, b in ipairs({ sizeBox, heatBox, colorBox }) do
+				b.FocusLost:Connect(applyFire)
+			end
+		end
+
+		-- Part Giratória: segure o botão do mouse (ou o dedo) numa part, arraste para movê-la.
+		-- Ela gira muito rápido e arremessa quem ela tocar. O slider é a velocidade de giro.
+		do
+			local mouse = player:GetMouse()
+			local grabOn, holding, heldPart, grabSpeed = false, false, nil, 40
+			local holdInput = nil -- o dedo/botão que está segurando (outros dedos não soltam a part)
+			local highlight = nil
+			local sendAcc = 0
+			local grabR = nil
+			local rp = RaycastParams.new()
+			rp.FilterType = Enum.RaycastFilterType.Exclude
+
+			task.spawn(function()
+				grabR = ReplicatedStorage:WaitForChild("PouGrab", 15)
+				if not grabR then return end
+				grabR.OnClientEvent:Connect(function(kind, v, reason)
+					if kind == "state" and v == false then -- o servidor recusou ou soltou
+						holding, heldPart, holdInput = false, nil, nil
+						if highlight then highlight:Destroy() highlight = nil end
+						if type(reason) == "string" then showMessage(reason, "Part Giratória") end
+					end
+				end)
+			end)
+
+			local function send(...)
+				if grabR then grabR:FireServer(...) end
+			end
+
+			local function setHolding(on, part)
+				holding = on
+				heldPart = on and part or nil
+				if highlight then highlight:Destroy() highlight = nil end
+				if on and part then
+					highlight = Instance.new("Highlight")
+					highlight.FillTransparency = 0.6
+					highlight.FillColor = THEME.accent
+					highlight.OutlineColor = Color3.new(1, 1, 1)
+					highlight.Adornee = part
+					highlight.Parent = part
+				end
+			end
+
+			UserInputService.InputBegan:Connect(function(input, processed)
+				if processed or not grabOn or holding then return end
+				if input.UserInputType ~= Enum.UserInputType.MouseButton1
+					and input.UserInputType ~= Enum.UserInputType.Touch then return end
+				local t = mouse.Target
+				if not t or t:IsA("Terrain") then
+					showMessage("Nenhuma part embaixo do mouse", "Part Giratória")
+					return
+				end
+				if player.Character and t:IsDescendantOf(player.Character) then return end
+				if not grabR then
+					showMessage("O módulo servidor local não respondeu", "Part Giratória")
+					return
+				end
+				holdInput = input
+				send("grab", t, grabSpeed)
+				setHolding(true, t)
+			end)
+
+			UserInputService.InputEnded:Connect(function(input)
+				if not holding then return end
+				local sameTouch = input == holdInput
+				local sameMouse = input.UserInputType == Enum.UserInputType.MouseButton1
+					and holdInput and holdInput.UserInputType == Enum.UserInputType.MouseButton1
+				if sameTouch or sameMouse then
+					holdInput = nil
+					send("release")
+					setHolding(false)
+				end
+			end)
+
+			RunService.RenderStepped:Connect(function(dt)
+				if not holding or not heldPart then return end
+				if not heldPart.Parent then
+					send("release")
+					setHolding(false)
+					return
+				end
+				sendAcc += dt
+				if sendAcc < 1 / 30 then return end
+				sendAcc = 0
+
+				local cam = workspace.CurrentCamera
+				if not cam then return end
+				local ray
+				if UserInputService.MouseEnabled then
+					local loc = UserInputService:GetMouseLocation()
+					ray = cam:ViewportPointToRay(loc.X, loc.Y)
+				else
+					ray = cam:ScreenPointToRay(mouse.X, mouse.Y)
+				end
+				local ignore = { heldPart }
+				if player.Character then table.insert(ignore, player.Character) end
+				rp.FilterDescendantsInstances = ignore
+				local hit = workspace:Raycast(ray.Origin, ray.Direction * 500, rp)
+				local pos
+				if hit then
+					pos = hit.Position + hit.Normal * (heldPart.Size.Magnitude * 0.25 + 1)
+				else
+					pos = ray.Origin + ray.Direction * 60
+				end
+				send("move", pos)
+			end)
+
+			createFeature("Part Giratória", {
+				min = 1,
+				max = 100,
+				initial = grabSpeed,
+				noRestore = true,
+				onToggle = function(on)
+					grabOn = on
+					if not on and holding then
+						send("release")
+						setHolding(false)
+					end
+				end,
+				onChange = function(v)
+					grabSpeed = v
+					if holding then send("speed", v) end
+				end,
+			})
+		end
+
+		createFeature("Aviso de Jogo Crackeado", {
+			noRestore = true,
+			onToggle = function(on)
+				fireRemote("PouCrack", on)
+			end,
+		})
 	end
 
 	----------------------------------------------------------------
@@ -6917,6 +9760,335 @@ local okAll, errAll = pcall(function()
 		})
 	end)
 
+	-- Ferramentas de arrastar (usadas pelos painéis abaixo)
+	local function makeDraggable(handle, target, onEnd)
+		local dragging, startPos, startMouse = false, nil, nil
+		handle.InputBegan:Connect(function(input)
+			if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+				dragging = true
+				startMouse = input.Position
+				startPos = target.Position
+				input.Changed:Connect(function()
+					if input.UserInputState == Enum.UserInputState.End then
+						dragging = false
+						if onEnd then onEnd() end
+					end
+				end)
+			end
+		end)
+		UserInputService.InputChanged:Connect(function(input)
+			if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+				local d = input.Position - startMouse
+				target.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + d.X, startPos.Y.Scale, startPos.Y.Offset + d.Y)
+			end
+		end)
+	end
+
+	-- vidro simples para os painéis flutuantes
+	local function glassPanel(parent, size, pos, radius)
+		local f = Instance.new("Frame")
+		f.Size = size
+		f.Position = pos
+		f.BackgroundColor3 = Color3.fromRGB(8, 8, 14)
+		f.BackgroundTransparency = 0.4
+		f.BorderSizePixel = 0
+		f.Active = true
+		f.ClipsDescendants = true
+		f.Parent = parent
+		corner(f, radius)
+		glassSheen(f, radius)
+		glassRim(f, radius)
+		return f
+	end
+
+	-- ESP: cor por distância (perto = vermelho, longe = verde)
+	try("cordist", function()
+		Feat.forceTab = "ESP"
+		local maxD = 400
+		createFeature("ESP: Cor por Distância", {
+			min = 50,
+			max = 1000,
+			initial = maxD,
+			onToggle = function(on)
+				Feat.distColor = on
+			end,
+			onChange = function(v)
+				Feat.distMax = v
+			end,
+		})
+		Feat.distMax = maxD
+	end)
+
+	-- ESP: setas na borda da tela apontando para quem está fora da câmera
+	try("setas", function()
+		Feat.forceTab = "ESP"
+		local on = false
+		local sg = Instance.new("ScreenGui")
+		sg.Name = "PouEdgeArrows"
+		sg.ResetOnSpawn = false
+		sg.IgnoreGuiInset = true
+		sg.DisplayOrder = 7
+		sg.Enabled = false
+		sg.Parent = player:WaitForChild("PlayerGui")
+
+		local pool = {}
+		local function get(plr)
+			local e = pool[plr]
+			if e then return e end
+			local a = Instance.new("TextLabel")
+			a.Size = UDim2.fromOffset(26, 26)
+			a.AnchorPoint = Vector2.new(0.5, 0.5)
+			a.BackgroundTransparency = 1
+			a.Text = "▶"
+			a.Font = Enum.Font.GothamBold
+			a.TextSize = 22
+			a.TextColor3 = Color3.new(1, 1, 1)
+			a.TextStrokeTransparency = 0.4
+			a.Visible = false
+			a.Parent = sg
+			local d = Instance.new("TextLabel")
+			d.Size = UDim2.fromOffset(50, 14)
+			d.AnchorPoint = Vector2.new(0.5, 0.5)
+			d.BackgroundTransparency = 1
+			d.Font = Enum.Font.GothamBold
+			d.TextSize = 11
+			d.TextColor3 = Color3.new(1, 1, 1)
+			d.TextStrokeTransparency = 0.4
+			d.Visible = false
+			d.Parent = sg
+			e = { a = a, d = d }
+			pool[plr] = e
+			return e
+		end
+
+		RunService.RenderStepped:Connect(function()
+			if not on then return end
+			local cam = workspace.CurrentCamera
+			if not cam then return end
+			local vs = cam.ViewportSize
+			local center = vs / 2
+			local mine = player.Character and player.Character:FindFirstChild("HumanoidRootPart")
+			for _, plr in ipairs(Players:GetPlayers()) do
+				if plr ~= player then
+					local e = get(plr)
+					local root = plr.Character and plr.Character:FindFirstChild("HumanoidRootPart")
+					local show = false
+					if root and not (Feat.hideTeam and Feat.isMate(plr)) then
+						local p = cam:WorldToViewportPoint(root.Position)
+						local inside = p.Z > 0 and p.X > 0 and p.X < vs.X and p.Y > 0 and p.Y < vs.Y
+						if not inside then
+							local dir = Vector2.new(p.X, p.Y) - center
+							if p.Z < 0 then dir = -dir end
+							if dir.Magnitude < 1 then dir = Vector2.new(0, -1) end
+							dir = dir.Unit
+							local margin = 40
+							local sx = (vs.X / 2 - margin) / math.max(math.abs(dir.X), 0.001)
+							local sy = (vs.Y / 2 - margin) / math.max(math.abs(dir.Y), 0.001)
+							local pos = center + dir * math.min(sx, sy)
+							local col = Feat.colorOf(plr)
+							e.a.Position = UDim2.fromOffset(pos.X, pos.Y)
+							e.a.Rotation = math.deg(math.atan2(dir.Y, dir.X))
+							e.a.TextColor3 = col
+							local lp = pos - dir * 24
+							e.d.Position = UDim2.fromOffset(lp.X, lp.Y)
+							e.d.TextColor3 = col
+							e.d.Text = mine and (math.floor((mine.Position - root.Position).Magnitude + 0.5) .. "m") or ""
+							show = true
+						end
+					end
+					e.a.Visible = show
+					e.d.Visible = show
+				end
+			end
+		end)
+
+		Players.PlayerRemoving:Connect(function(plr)
+			local e = pool[plr]
+			if e then
+				e.a:Destroy()
+				e.d:Destroy()
+				pool[plr] = nil
+			end
+		end)
+
+		createFeature("ESP: Setas nas Bordas", {
+			onToggle = function(v)
+				on = v
+				sg.Enabled = v
+				if not v then
+					for _, e in pairs(pool) do
+						e.a.Visible = false
+						e.d.Visible = false
+					end
+				end
+			end,
+		})
+	end)
+
+	-- Painel flutuante: relógio + FPS + ping (vidro, arrastável)
+	try("relogio", function()
+		Feat.forceTab = "Ferramentas"
+		local cg = Instance.new("ScreenGui")
+		cg.Name = "PouClock"
+		cg.ResetOnSpawn = false
+		cg.IgnoreGuiInset = true
+		cg.DisplayOrder = 25
+		cg.Enabled = false
+		cg.Parent = player:WaitForChild("PlayerGui")
+
+		local cp = Settings.clockPos
+		local startPos = (type(cp) == "table" and cp.x and cp.y) and UDim2.fromOffset(cp.x, cp.y) or UDim2.fromOffset(16, 64)
+		local box = glassPanel(cg, UDim2.fromOffset(196, 78), startPos, 18)
+
+		local function lbl(y, h, size, font, color)
+			local l = Instance.new("TextLabel")
+			l.Position = UDim2.fromOffset(16, y)
+			l.Size = UDim2.new(1, -32, 0, h)
+			l.BackgroundTransparency = 1
+			l.Font = font
+			l.TextSize = size
+			l.TextColor3 = color
+			l.TextXAlignment = Enum.TextXAlignment.Left
+			l.Parent = box
+			return l
+		end
+		local timeL = lbl(6, 32, 26, Enum.Font.GothamBold, Color3.new(1, 1, 1))
+		local dateL = lbl(38, 14, 11, Enum.Font.GothamMedium, THEME.sub)
+		local statL = lbl(54, 16, 12, Enum.Font.GothamSemibold, Color3.fromRGB(140, 190, 255))
+
+		makeDraggable(box, box, function()
+			Settings.clockPos = { x = box.AbsolutePosition.X, y = box.AbsolutePosition.Y }
+			saveSoon()
+		end)
+
+		local on = false
+		local acc, frames, fps = 0, 0, 0
+		RunService.RenderStepped:Connect(function(dt)
+			if not on then return end
+			acc += dt
+			frames += 1
+			if acc >= 0.5 then
+				fps = math.floor(frames / acc + 0.5)
+				acc, frames = 0, 0
+				timeL.Text = os.date("%H:%M:%S")
+				dateL.Text = os.date("%d/%m/%Y")
+				local ok, ping = pcall(function()
+					return game:GetService("Stats").Network.ServerStatsItem["Data Ping"]:GetValue()
+				end)
+				statL.Text = fps .. " FPS" .. (ok and ("  •  " .. math.floor(ping + 0.5) .. " ms") or "")
+			end
+		end)
+
+		createFeature("Painel: Relógio e FPS", {
+			onToggle = function(v)
+				on = v
+				cg.Enabled = v
+			end,
+		})
+	end)
+
+	-- Log de Ações: histórico do que foi ligado e desligado
+	try("log", function()
+		Feat.forceTab = "Ferramentas"
+		local lg = Instance.new("ScreenGui")
+		lg.Name = "PouActionLog"
+		lg.ResetOnSpawn = false
+		lg.IgnoreGuiInset = true
+		lg.DisplayOrder = 26
+		lg.Enabled = false
+		lg.Parent = player:WaitForChild("PlayerGui")
+
+		local win = glassPanel(lg, UDim2.fromOffset(300, 240), UDim2.new(1, -316, 0, 70), 18)
+
+		local bar = Instance.new("Frame")
+		bar.Size = UDim2.new(1, 0, 0, 34)
+		bar.BackgroundTransparency = 1
+		bar.Active = true
+		bar.Parent = win
+		local ttl = Instance.new("TextLabel")
+		ttl.Position = UDim2.fromOffset(16, 0)
+		ttl.Size = UDim2.new(1, -90, 1, 0)
+		ttl.BackgroundTransparency = 1
+		ttl.Text = "Log de Ações"
+		ttl.TextColor3 = Color3.new(1, 1, 1)
+		ttl.Font = Enum.Font.GothamBold
+		ttl.TextSize = 14
+		ttl.TextXAlignment = Enum.TextXAlignment.Left
+		ttl.Parent = bar
+		local clear = Instance.new("TextButton")
+		clear.Size = UDim2.fromOffset(56, 22)
+		clear.Position = UDim2.new(1, -68, 0, 6)
+		clear.BackgroundColor3 = Color3.new(1, 1, 1)
+		clear.BackgroundTransparency = 0.85
+		clear.Text = "Limpar"
+		clear.TextColor3 = Color3.new(1, 1, 1)
+		clear.Font = Enum.Font.GothamBold
+		clear.TextSize = 11
+		clear.AutoButtonColor = false
+		clear.Parent = bar
+		corner(clear, 11)
+
+		local list = Instance.new("ScrollingFrame")
+		list.Position = UDim2.fromOffset(10, 38)
+		list.Size = UDim2.new(1, -20, 1, -48)
+		list.BackgroundTransparency = 1
+		list.BorderSizePixel = 0
+		list.ScrollBarThickness = 3
+		list.AutomaticCanvasSize = Enum.AutomaticSize.Y
+		list.CanvasSize = UDim2.new()
+		list.Parent = win
+		local ll = Instance.new("UIListLayout")
+		ll.Padding = UDim.new(0, 2)
+		ll.SortOrder = Enum.SortOrder.LayoutOrder
+		ll.Parent = list
+
+		local function rebuild()
+			for _, c in ipairs(list:GetChildren()) do
+				if c:IsA("TextLabel") then c:Destroy() end
+			end
+			if #Feat.logs == 0 then
+				local l = Instance.new("TextLabel")
+				l.Size = UDim2.new(1, 0, 0, 18)
+				l.BackgroundTransparency = 1
+				l.Text = "Nada ainda. Ligue ou desligue uma função."
+				l.TextColor3 = THEME.sub
+				l.Font = Enum.Font.Gotham
+				l.TextSize = 12
+				l.TextXAlignment = Enum.TextXAlignment.Left
+				l.Parent = list
+				return
+			end
+			for i, e in ipairs(Feat.logs) do
+				local l = Instance.new("TextLabel")
+				l.LayoutOrder = i
+				l.Size = UDim2.new(1, 0, 0, 16)
+				l.BackgroundTransparency = 1
+				l.Text = os.date("%H:%M:%S", e.t) .. "   " .. (e.on and "ligou" or "desligou") .. "  " .. tr(e.name)
+				l.TextColor3 = e.on and Color3.fromRGB(110, 230, 140) or Color3.fromRGB(255, 120, 120)
+				l.Font = Enum.Font.GothamMedium
+				l.TextSize = 12
+				l.TextXAlignment = Enum.TextXAlignment.Left
+				l.TextTruncate = Enum.TextTruncate.AtEnd
+				l.Parent = list
+			end
+		end
+		clear.MouseButton1Click:Connect(function()
+			table.clear(Feat.logs)
+			rebuild()
+		end)
+		Feat.logHook = function()
+			if lg.Enabled then rebuild() end
+		end
+		makeDraggable(bar, win)
+
+		createFeature("Log de Ações", {
+			onToggle = function(v)
+				lg.Enabled = v
+				if v then rebuild() end
+			end,
+		})
+	end)
+
 	try("itens", function()
 		Feat.forceTab = "ESP"
 		local on = false
@@ -8584,12 +11756,264 @@ do
 	end)
 end
 
+------------------------------------------------------------------
+-- Início: perfil de quem está usando + atualizações do script
+------------------------------------------------------------------
+do
+	local LocalizationService = game:GetService("LocalizationService")
+	local MarketplaceService = game:GetService("MarketplaceService")
+	local StatsService = game:GetService("Stats")
+	local startT = os.clock()
+
+	local function mkCard(name, sortKey, h, auto)
+		local c = Instance.new("Frame")
+		c.Name = name
+		c.Size = UDim2.new(1, -4, 0, h)
+		if auto then c.AutomaticSize = Enum.AutomaticSize.Y end
+		c.BackgroundColor3 = THEME.card
+		c.BorderSizePixel = 0
+		c.LayoutOrder = nextOrder()
+		c:SetAttribute("PouName", name)
+		c:SetAttribute("PouSort", sortKey)
+		c:SetAttribute("PouForceTab", "Início")
+		c.Parent = scroll
+		corner(c, 10)
+		stroke(c, THEME.stroke, 1)
+		return c
+	end
+
+	----------------------------------------------------------------
+	-- Perfil
+	----------------------------------------------------------------
+	local card = mkCard("Perfil", "!1", 352)
+
+	local avatar = Instance.new("ImageLabel")
+	avatar.Position = UDim2.fromOffset(14, 14)
+	avatar.Size = UDim2.fromOffset(84, 84)
+	avatar.BackgroundColor3 = THEME.accent
+	avatar.Image = "rbxthumb://type=AvatarHeadShot&id=" .. player.UserId .. "&w=150&h=150"
+	avatar.Parent = card
+	corner(avatar, 42)
+	stroke(avatar, Color3.new(1, 1, 1), 2).Transparency = 0.4
+
+	local nameL = Instance.new("TextLabel")
+	nameL.Position = UDim2.fromOffset(112, 18)
+	nameL.Size = UDim2.new(1, -250, 0, 26)
+	nameL.BackgroundTransparency = 1
+	nameL.Text = (player.DisplayName ~= "" and player.DisplayName or player.Name)
+	nameL.TextColor3 = THEME.text
+	nameL.Font = Enum.Font.GothamBold
+	nameL.TextSize = 20
+	nameL.TextXAlignment = Enum.TextXAlignment.Left
+	nameL.TextTruncate = Enum.TextTruncate.AtEnd
+	nameL.Parent = card
+
+	local userL = Instance.new("TextLabel")
+	userL.Position = UDim2.fromOffset(112, 46)
+	userL.Size = UDim2.new(1, -250, 0, 18)
+	userL.BackgroundTransparency = 1
+	userL.Text = "@" .. player.Name
+	userL.TextColor3 = THEME.sub
+	userL.Font = Enum.Font.GothamMedium
+	userL.TextSize = 13
+	userL.TextXAlignment = Enum.TextXAlignment.Left
+	userL.TextTruncate = Enum.TextTruncate.AtEnd
+	userL.Parent = card
+
+	local idL = Instance.new("TextLabel")
+	idL.Position = UDim2.fromOffset(112, 66)
+	idL.Size = UDim2.new(1, -250, 0, 16)
+	idL.BackgroundTransparency = 1
+	idL.Text = "ID " .. player.UserId
+	idL.TextColor3 = THEME.sub
+	idL.Font = Enum.Font.Gotham
+	idL.TextSize = 12
+	idL.TextXAlignment = Enum.TextXAlignment.Left
+	idL.Parent = card
+
+	-- esconder localização (para gravar ou transmitir)
+	local privacyBtn = Instance.new("TextButton")
+	privacyBtn.Size = UDim2.fromOffset(120, 24)
+	privacyBtn.Position = UDim2.new(1, -134, 0, 14)
+	privacyBtn.BackgroundColor3 = THEME.accent
+	privacyBtn.Font = Enum.Font.GothamBold
+	privacyBtn.TextSize = 11
+	privacyBtn.TextColor3 = Color3.new(1, 1, 1)
+	privacyBtn.AutoButtonColor = false
+	privacyBtn.Parent = card
+	corner(privacyBtn, 12)
+
+	local rows, order = {}, {
+		"País", "Cidade", "Fuso horário", "Conta criada", "Assinatura", "Idioma do Roblox",
+		"Dispositivo", "Jogo", "Servidor", "Conexão", "Tempo de sessão", "Executor",
+	}
+	for i, label in ipairs(order) do
+		local y = 108 + (i - 1) * 19
+		local l = Instance.new("TextLabel")
+		l.Position = UDim2.fromOffset(16, y)
+		l.Size = UDim2.fromOffset(118, 18)
+		l.BackgroundTransparency = 1
+		l.Text = label
+		l.TextColor3 = THEME.sub
+		l.Font = Enum.Font.GothamMedium
+		l.TextSize = 12
+		l.TextXAlignment = Enum.TextXAlignment.Left
+		l.Parent = card
+		local v = Instance.new("TextLabel")
+		v.Position = UDim2.fromOffset(138, y)
+		v.Size = UDim2.new(1, -152, 0, 18)
+		v.BackgroundTransparency = 1
+		v.Text = "..."
+		v.TextColor3 = THEME.text
+		v.Font = Enum.Font.GothamSemibold
+		v.TextSize = 12
+		v.TextXAlignment = Enum.TextXAlignment.Left
+		v.TextTruncate = Enum.TextTruncate.AtEnd
+		v.Parent = card
+		rows[label] = v
+	end
+
+	local geo, countryCode, gameName = nil, nil, nil
+	local private = Settings.privacy == true
+	local HIDDEN = "•••••"
+
+	local function renderGeo()
+		privacyBtn.Text = private and "Mostrar local" or "Ocultar local"
+		local country = "Indisponível"
+		if geo and geo.country_name then
+			country = geo.country_name .. (countryCode and (" (" .. countryCode .. ")") or "")
+		elseif countryCode then
+			country = countryCode
+		end
+		local city = "Indisponível (precisa de executor com request)"
+		if geo and geo.city then
+			city = geo.city .. (geo.region and (", " .. geo.region) or "")
+		end
+		local tz = geo and geo.timezone or "Indisponível"
+		rows["País"].Text = private and HIDDEN or country
+		rows["Cidade"].Text = private and HIDDEN or city
+		rows["Fuso horário"].Text = private and HIDDEN or tz
+	end
+
+	privacyBtn.MouseButton1Click:Connect(function()
+		playSound("click")
+		private = not private
+		Settings.privacy = private
+		saveSoon()
+		renderGeo()
+	end)
+
+	-- dados fixos
+	local days = player.AccountAge
+	local created = os.date("%d/%m/%Y", os.time() - days * 86400)
+	rows["Conta criada"].Text = string.format("≈ %s (%.1f anos)", created, days / 365)
+	local mem = tostring(player.MembershipType):gsub("Enum.MembershipType.", "")
+	rows["Assinatura"].Text = (mem == "Premium") and "Roblox Premium" or "Grátis"
+	local okLoc, loc = pcall(function() return LocalizationService.RobloxLocaleId end)
+	rows["Idioma do Roblox"].Text = okLoc and tostring(loc) or "Indisponível"
+	local dev = "Computador"
+	if UserInputService.TouchEnabled and not UserInputService.KeyboardEnabled then
+		dev = "Celular / Tablet"
+	elseif UserInputService.GamepadEnabled and not UserInputService.KeyboardEnabled then
+		dev = "Controle"
+	end
+	rows["Dispositivo"].Text = dev
+	local okEx, exName, exVer = pcall(function()
+		if type(genv.identifyexecutor) == "function" then return genv.identifyexecutor() end
+	end)
+	rows["Executor"].Text = (okEx and exName) and (tostring(exName) .. (exVer and (" " .. tostring(exVer)) or "")) or "Não detectado"
+	renderGeo()
+
+	-- dados que precisam de internet
+	task.spawn(function()
+		local ok, name = pcall(function() return MarketplaceService:GetProductInfo(game.PlaceId).Name end)
+		gameName = ok and name or ("Place " .. game.PlaceId)
+		rows["Jogo"].Text = gameName
+	end)
+	task.spawn(function()
+		local okc, code = pcall(function() return LocalizationService:GetCountryRegionForPlayerAsync(player) end)
+		if okc then countryCode = code end
+		local req = genv.request or genv.http_request
+		if type(req) == "function" then
+			local ok2, res = pcall(req, { Url = "https://ipapi.co/json/", Method = "GET" })
+			if ok2 and type(res) == "table" and res.Body then
+				local okj, data = pcall(function() return HttpService:JSONDecode(res.Body) end)
+				if okj and type(data) == "table" and not data.error then
+					geo = data
+					countryCode = countryCode or data.country_code
+				end
+			end
+		end
+		renderGeo()
+	end)
+
+	-- atualiza servidor, conexão e tempo de sessão
+	task.spawn(function()
+		while card.Parent do
+			if Feat.tab == "Início" then
+				rows["Servidor"].Text = string.format("%d/%d jogadores  •  %s", #Players:GetPlayers(), Players.MaxPlayers, string.sub(game.JobId ~= "" and game.JobId or "local", 1, 8))
+				local okp, ping = pcall(function() return StatsService.Network.ServerStatsItem["Data Ping"]:GetValue() end)
+				rows["Conexão"].Text = okp and (math.floor(ping + 0.5) .. " ms") or "Indisponível"
+				local s = math.floor(os.clock() - startT)
+				rows["Tempo de sessão"].Text = string.format("%02d:%02d:%02d", s // 3600, (s % 3600) // 60, s % 60)
+			end
+			task.wait(1)
+		end
+	end)
+
+	----------------------------------------------------------------
+	-- Atualizações
+	----------------------------------------------------------------
+	local up = mkCard("Atualizações", "!2", 0, true)
+	local pad = Instance.new("UIPadding")
+	pad.PaddingTop = UDim.new(0, 12)
+	pad.PaddingBottom = UDim.new(0, 12)
+	pad.PaddingLeft = UDim.new(0, 14)
+	pad.PaddingRight = UDim.new(0, 14)
+	pad.Parent = up
+	local lay = Instance.new("UIListLayout")
+	lay.Padding = UDim.new(0, 4)
+	lay.SortOrder = Enum.SortOrder.LayoutOrder
+	lay.Parent = up
+
+	local n = 0
+	local function line(text, size, font, color)
+		n += 1
+		local l = Instance.new("TextLabel")
+		l.LayoutOrder = n
+		l.Size = UDim2.new(1, 0, 0, 0)
+		l.AutomaticSize = Enum.AutomaticSize.Y
+		l.BackgroundTransparency = 1
+		l.Text = text
+		l.TextColor3 = color
+		l.Font = font
+		l.TextSize = size
+		l.TextWrapped = true
+		l.TextXAlignment = Enum.TextXAlignment.Left
+		l.TextYAlignment = Enum.TextYAlignment.Top
+		l.Parent = up
+		return l
+	end
+	local head = line("Atualizações", 16, Enum.Font.GothamBold, THEME.text)
+	reg(head, "Atualizações")
+	line("Versão instalada: v" .. SCRIPT_VERSION, 13, Enum.Font.GothamSemibold, THEME.accent:Lerp(Color3.new(1, 1, 1), 0.35))
+	for i, e in ipairs(CHANGELOG) do
+		local sp = line("", 6, Enum.Font.Gotham, THEME.sub)
+		sp.Size = UDim2.new(1, 0, 0, 6)
+		sp.AutomaticSize = Enum.AutomaticSize.None
+		line("v" .. e.v .. "  •  " .. e.date .. (i == 1 and "  •  NOVO" or ""), 13, Enum.Font.GothamBold, THEME.text)
+		for _, it in ipairs(e.items) do
+			line("•  " .. it, 12, Enum.Font.Gotham, THEME.sub)
+		end
+	end
+end
+
 -- Abas: barra lateral à esquerda. Cada aba mostra só as funções dela
 -- (ESP mostra tudo do ESP, Aimbot tudo do Aimbot, etc.).
 do
-	local TAB_LIST = { "Personagem", "ESP", "Aimbot", "Jogadores", "Efeitos", "Ferramentas", "Configuração" }
+	local TAB_LIST = { "Início", "Personagem", "ESP", "Aimbot", "Jogadores", "Efeitos", "Ferramentas", "Configuração" }
 	local TELE = { ["Teleporte"] = true, ["Teleporte por Clique"] = true, ["Sem Animação no Teleporte"] = true }
-	local SBW, ROW, TOP = 132, 36, 8
+	local SBW, ROW, TOP = 132, 33, 8
 
 	-- distribui os cartões nas abas, na ordem em que foram criados
 	local kids = {}
@@ -8617,6 +12041,113 @@ do
 				tab = (nm and TELE[nm]) and "Jogadores" or "Ferramentas"
 			end
 			d:SetAttribute("PouTab", d:GetAttribute("PouForceTab") or tab)
+		end
+	end
+
+
+	-- Ordem alfabética dentro de cada aba. Variantes ficam junto da função principal
+	-- (ex.: "ESP dos Jogadores" e "Cor do ESP"). Textos soltos (dicas, créditos) não mudam de lugar.
+	do
+		local GROUP = {
+			-- Personagem
+			["Velocidade na Água"] = "Velocidade",
+			["Velocidade no Ar"] = "Velocidade",
+			["Sensibilidade da Câmera"] = "Câmera Livre",
+			["Zoom Máximo da Câmera"] = "Câmera Livre",
+			["Zoom Mínimo da Câmera"] = "Câmera Livre",
+			["Super Pulo"] = "Pulo Infinito",
+			["Planar com o Pulo"] = "Pulo Infinito",
+			["Bunny Hop"] = "Pulo Infinito",
+			-- ESP
+			["Nomes dos Jogadores"] = "ESP dos Jogadores",
+			["Vida dos Jogadores"] = "ESP dos Jogadores",
+			["ESP: Cor do Time"] = "ESP dos Jogadores",
+			["Outline do ESP"] = "ESP dos Jogadores",
+			["Barra de Vida"] = "ESP dos Jogadores",
+			["Item na Mão"] = "ESP dos Jogadores",
+			["Esconder Meu Time"] = "ESP dos Jogadores",
+			["Tracers"] = "ESP dos Jogadores",
+			["Caixa 2D"] = "ESP dos Jogadores",
+			["Distância com Cor"] = "ESP dos Jogadores",
+			["Esqueleto"] = "ESP dos Jogadores",
+			["Cor para Pouca Vida"] = "ESP dos Jogadores",
+			["Cor do ESP"] = "ESP dos Jogadores",
+			["ESP de Itens"] = "ESP dos Jogadores",
+			["Seta do Mais Próximo"] = "ESP dos Jogadores",
+			["Alcance do Radar"] = "Radar 2D",
+			-- Mira / Aimbot
+			["Tamanho da Mira"] = "Mira",
+			["Hitbox: Mostrar"] = "Hitbox Aumentada",
+			["Hitbox: Ignorar Time"] = "Hitbox Aumentada",
+			-- Jogadores / Ferramentas
+			["Seguir Jogador"] = "Observar Jogador",
+			["Teleporte por Clique"] = "Teleporte",
+			["Sem Animação no Teleporte"] = "Teleporte",
+			-- Efeitos
+			["Rastro e Brilho Dinâmicos"] = "Rastro Colorido",
+		}
+
+		local FOLD = {
+			["á"] = "a", ["à"] = "a", ["â"] = "a", ["ã"] = "a", ["ä"] = "a",
+			["é"] = "e", ["è"] = "e", ["ê"] = "e", ["ë"] = "e",
+			["í"] = "i", ["ì"] = "i", ["î"] = "i", ["ï"] = "i",
+			["ó"] = "o", ["ò"] = "o", ["ô"] = "o", ["õ"] = "o", ["ö"] = "o",
+			["ú"] = "u", ["ù"] = "u", ["û"] = "u", ["ü"] = "u",
+			["ç"] = "c",
+			["Á"] = "a", ["À"] = "a", ["Â"] = "a", ["Ã"] = "a",
+			["É"] = "e", ["Ê"] = "e", ["Í"] = "i",
+			["Ó"] = "o", ["Ô"] = "o", ["Õ"] = "o", ["Ú"] = "u", ["Ç"] = "c",
+		}
+		local function fold(s)
+			local out = {}
+			for _, cp in utf8.codes(s) do
+				local ch = utf8.char(cp)
+				out[#out + 1] = FOLD[ch] or ch
+			end
+			return string.lower(table.concat(out))
+		end
+		local function dn(k)
+			return PT_NAMES[k] or k
+		end
+		local function baseOf(nm)
+			local g = GROUP[nm]
+			if g then return g end
+			local pre = nm:match("^(.-): ")
+			if pre then return pre end
+			return nm
+		end
+
+		local byTab = {}
+		for _, d in ipairs(kids) do
+			local tb = d:GetAttribute("PouTab")
+			if tb and not d:GetAttribute("PouSection") then
+				byTab[tb] = byTab[tb] or {}
+				table.insert(byTab[tb], d)
+			end
+		end
+		for _, items in pairs(byTab) do
+			local slots, cards = {}, {}
+			for i, d in ipairs(items) do
+				slots[i] = d.LayoutOrder
+				if d:GetAttribute("PouName") then table.insert(cards, d) end
+			end
+			table.sort(cards, function(a, b)
+				local na = a:GetAttribute("PouSort") or a:GetAttribute("PouName")
+				local nb = b:GetAttribute("PouSort") or b:GetAttribute("PouName")
+				local ba, bb = baseOf(na), baseOf(nb)
+				local ka, kb = fold(dn(ba)), fold(dn(bb))
+				if ka ~= kb then return ka < kb end
+				local ra, rb = (na == ba) and 0 or 1, (nb == bb) and 0 or 1
+				if ra ~= rb then return ra < rb end
+				return fold(dn(na)) < fold(dn(nb))
+			end)
+			local ci = 0
+			for i, d in ipairs(items) do
+				if d:GetAttribute("PouName") then
+					ci += 1
+					cards[ci].LayoutOrder = slots[i]
+				end
+			end
 		end
 	end
 
@@ -8674,6 +12205,7 @@ do
 	local buttons = {}
 	local icons = {}
 	local ICONS = {
+		["Início"] = "⌂",
 		["Personagem"] = "☻",
 		["ESP"] = "◉",
 		["Aimbot"] = "⊕",
@@ -8833,7 +12365,7 @@ do
 	end
 	if Feat.compactPending ~= nil then Feat.setCompact(Feat.compactPending) end
 
-	setTab(table.find(TAB_LIST, Settings.tab) and Settings.tab or "Personagem", true)
+	setTab(table.find(TAB_LIST, Settings.tab) and Settings.tab or "Início", true)
 end
 
 -- Ajuste de texto: toda frase da Gui encolhe (ou quebra linha) até caber no espaço dela.
